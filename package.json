@@ -1,0 +1,68 @@
+{
+  "name": "omp-persistent-mode",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Persistent mode plugin for Oh My Pi (OMP): keep a lead agent working toward one objective across rounds with parallel read-only specialists, independent review, interruptible waits, and resumable rounds.",
+  "main": "./index.ts",
+  "files": [
+    "index.ts",
+    "lib/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "test:host": "node test/host.mjs"
+  },
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "omp-plugin",
+    "persistent-mode",
+    "agent"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MiaAI-Lab/omp-persistent-mode.git"
+  },
+  "omp": {
+    "name": "omp-persistent-mode",
+    "description": "Keep a lead agent working toward one objective across rounds with parallel read-only specialists, independent review, interruptible waits, and budget controls.",
+    "extensions": [
+      "./index.ts"
+    ],
+    "settings": {
+      "defaultMaxRounds": {
+        "type": "number",
+        "default": 50,
+        "min": 1,
+        "step": 1,
+        "description": "Round cap for persistent_start calls that omit max_rounds."
+      },
+      "defaultMaxMinutes": {
+        "type": "number",
+        "default": 120,
+        "min": 0.001,
+        "description": "Wall-clock cap in minutes for persistent_start calls that omit max_minutes."
+      },
+      "maxConsecutiveErrors": {
+        "type": "number",
+        "default": 3,
+        "min": 1,
+        "step": 1,
+        "description": "Pause the run after this many consecutive failed rounds."
+      },
+      "maxParallelAgents": {
+        "type": "number",
+        "default": 4,
+        "min": 1,
+        "step": 1,
+        "description": "Maximum simultaneous read-only specialists per batch."
+      },
+      "teamModel": {
+        "type": "string",
+        "description": "Optional model override for persistent_team specialists ('inherit' to match the lead model, or a provider/model selector)."
+      }
+    }
+  }
+}

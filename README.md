@@ -1,0 +1,278 @@
+# omp-persistent-mode
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
+[![OMP Plugin](https://img.shields.io/badge/OMP-plugin-orange.svg)](https://github.com/can1357/oh-my-pi)
+[![Zero Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#development--testing)
+
+Persistent mode plugin for **[Oh My Pi (OMP)](https://github.com/can1357/oh-my-pi)** — keep a lead agent working toward one concrete objective across rounds until it finishes with evidence, stops for your decision, pauses, or reaches its configured budget.
+
+Ported from [`dsh-persistent-mode`](https://github.com/Matthew-Laplace/dsh-persistent-mode) and built natively on OMP's `ExtensionAPI`, `session_stop` continuation hook, `runSubprocess` subagent runner, and plugin settings system.
+
+---
+
+## Features
+
+- **Autonomous multi-round execution** — Automatically queues `<persistent_round>` continuations via OMP's `session_stop` hook whenever the lead finishes a turn with no pending user messages.
+- **Parallel read-only specialists & independent review** — Dispatch concurrent fresh-context specialists via `persistent_team`, strictly locked to `read`, `grep`, and `glob` (`restrictToolNames: true`, no MCP/IRC/LSP/extension tools, plus a defense-in-depth `tool_call` guard).
+- **Interruptible waits** — Pause between checks of external jobs (CI builds, deployments, long commands) with `persistent_wait` without burning model turns; wakes immediately on new user input or when the timer expires.
+- **Hard stop & pause guardrails** — Bounded by round cap, wall-clock deadline (enforced even mid-wait and mid-team), consecutive error threshold, max-tokens stop, and `Esc`/abort cancellation.
+- **Human-in-the-loop authority** — Only a direct human turn (or `/persistent` slash command) can start or resume a run. Automated rounds and subagents cannot start or resume persistent mode.
+- **Restart-safe session persistence** — Persists state snapshots into OMP's session branch history and restores previously active runs as `paused (restarted)` on restart/resume so autonomous turns never silently resume without your confirmation.
+- **Interactive controls** — Full `/persistent` slash command with tab completion and a live TUI status bar indicator.
+- **Zero runtime dependencies** — Pure TypeScript/ESM, runs directly under OMP's embedded Bun runtime and passes unit tests on Node 22+ or Bun.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart TD
+    U["User prompt or /persistent start"] --> S["persistent_start(objective, budgets)"]
+    S --> T["Lead executes a round (edits, tests, persistent_team, persistent_wait)"]
+    T --> Q{"Turn ended"}
+    Q -->|"persistent_finish"| DONE["Done (with verification summary)"]
+    Q -->|"persistent_stop"| STOP["Stopped (handed back to user)"]
+    Q -->|"persistent_pause / Esc / max-tokens / 3 errors / budget hit"| PAUSE["Paused (resumable on human turn)"]
+    Q -->|"Pending user message"| YIELD["Yield to user input"]
+    YIELD --> T
+    Q -->|"Idle & within budget"| NEXT["session_stop injects <persistent_round>"]
+    NEXT --> T
+```
+
+---
+
+## Installation
+
+### From GitHub (recommended)
+
+```sh
+omp plugin install github:MiaAI-Lab/omp-persistent-mode
+```
+
+### From a local clone
+
+```sh
+git clone https://github.com/MiaAI-Lab/omp-persistent-mode.git
+cd omp-persistent-mode
+omp plugin link .
+```
+
+Verify the installation:
+
+```sh
+omp plugin list
+omp plugin doctor
+```
+
+### One-off session (without installing)
+
+```sh
+omp --extension ./index.ts
+```
+
+### Reloading & Uninstalling
+
+- If you already have an open `omp` session, let any running task finish and run `/reload` (or restart with `omp -c`). New sessions pick up the plugin automatically.
+- To uninstall:
+
+```sh
+omp plugin uninstall omp-persistent-mode
+```
+
+---
+
+## Usage
+
+### Natural Language
+
+**Solo persistent run:**
+
+> Keep going in persistent mode until the failing tests all pass: run `npm test`, fix each failure, and verify.
+
+**Team run with parallel inspection and independent review:**
+
+> Use persistent mode with 3 worker attempts. Run two specialists in parallel to inspect the parser and test fixtures. As lead, reproduce the bug, apply the fix, and run the test suite. Then ask a fresh reviewer to check the changed files for regressions before reporting your evidence and any remaining risks.
+
+### Slash Command
+
+Control persistent mode directly in interactive sessions:
+
+```text
+/persistent status
+/persistent start [--rounds N] [--minutes M] [--agents K] <objective>
+/persistent pause [reason]
+/persistent resume
+/persistent stop [reason]
+```
+
+Short flags are also supported: `-r` (`--rounds`), `-m` (`--minutes`), `-a` (`--agents`).
+
+### Team Workflow Example
+
+Between batches, the lead owns all edits, commands, and verification:
+
+```js
+persistent_start({
+  objective: "Fix parser regressions and verify the test suite passes",
+  max_rounds: 15,
+  max_minutes: 45,
+  max_agents: 3,
+})
+
+// 1. Parallel read-only investigation
+persistent_team({
+  tasks: [
+    { role: "parser", task: "Trace token handling in src/parser.ts with exact file/line references" },
+    { role: "fixtures", task: "Inspect test/ for missing malformed-input test cases" },
+  ],
+})
+
+// 2. Lead verifies findings, edits code, and runs tests...
+
+// 3. Fresh independent reviewer after edits (consumes the 3rd attempt)
+persistent_team({
+  tasks: [
+    { role: "reviewer", task: "Independently review src/parser.ts and test/ for regressions or missing edge cases" },
+  ],
+})
+
+// 4. Lead verifies any findings and finishes with evidence
+persistent_finish({
+  summary: "Fixed off-by-one token slice in src/parser.ts:42, added 4 regression tests, npm test passes (42/42).",
+})
+```
+
+---
+
+## Tools
+
+All 8 tools are registered with `loadMode: "essential"` on the lead agent and automatically hidden from subagents.
+
+| Tool | Parameters | Purpose |
+|---|---|---|
+| `persistent_start` | `objective`, `max_rounds?`, `max_minutes?`, `max_agents?` | Open a persistent run on a direct human turn. Omit `max_agents` (or pass `0`) for solo mode. |
+| `persistent_team` | `tasks: Array<{ role, task }>` | Run read-only specialists concurrently. Returns `{ needs_attention, agents_left, reports }` in assignment order, including `denied_tools` and failures. |
+| `persistent_wait` | `seconds`, `reason` | Sleep inside the tool call until the timer expires or new input arrives (`woke: "timer" \| "inbox"`). |
+| `persistent_pause` | `reason` | Pause automatic rounds without discarding the objective. The wall clock keeps running. |
+| `persistent_resume` | *(none)* | Resume a paused run on a direct human turn if budget remains. |
+| `persistent_status` | *(none)* | Return JSON status, objective, round progress, elapsed/remaining budgets, and last team batch. |
+| `persistent_finish` | `summary` | Mark the run `done` with verification evidence and stop continuing after the current turn. |
+| `persistent_stop` | `reason` | End the run early (`stopped`) and hand the decision back to the user. |
+
+---
+
+## Stop & Pause Conditions
+
+A persistent run automatically stops or pauses when any of the following occur:
+
+| Condition | Resulting Status | Reason |
+|---|---|---|
+| Model calls `persistent_finish(summary)` | `done` | `finished: <summary>` |
+| Model calls `persistent_stop(reason)` | `stopped` | `<reason>` |
+| Model calls `persistent_pause(reason)` or `/persistent pause` | `paused` | `<reason>` |
+| Round cap exceeded (`round > max_rounds`) | `paused` | `round-limit` |
+| Wall-clock budget elapsed (checked between rounds and during `persistent_wait` / `persistent_team`) | `paused` | `time-limit` |
+| Consecutive failed rounds reach `maxConsecutiveErrors` (default `3`) | `paused` | `error` |
+| Turn ends on max output tokens (`stopReason === "length"`) | `paused` | `max-tokens` |
+| User cancels/aborts the turn (`Esc` / abort signal) | `paused` | `cancelled` |
+| OMP process restarts or session is resumed while active | `paused` | `restarted` |
+| Worker cleanup fails during `persistent_team` | `paused` | `worker-cleanup-failed` |
+
+If you send a message while a run is active, `persistent_wait` wakes immediately and `session_stop` yields so your message is handled first.
+
+---
+
+## Configuration
+
+Settings are resolved in ascending priority order: **defaults → user plugin config → project overrides → environment variables**.
+
+### Via OMP CLI
+
+```sh
+omp plugin config set omp-persistent-mode defaultMaxRounds 50
+omp plugin config set omp-persistent-mode defaultMaxMinutes 120
+omp plugin config set omp-persistent-mode maxConsecutiveErrors 3
+omp plugin config set omp-persistent-mode maxParallelAgents 4
+omp plugin config set omp-persistent-mode teamModel inherit
+```
+
+### Via Project Overrides (`.omp/plugin-overrides.json`)
+
+```json
+{
+  "settings": {
+    "omp-persistent-mode": {
+      "defaultMaxRounds": 25,
+      "defaultMaxMinutes": 60,
+      "maxConsecutiveErrors": 3,
+      "maxParallelAgents": 4,
+      "teamModel": "inherit"
+    }
+  }
+}
+```
+
+### Reference
+
+| Setting | Default | Environment Variable | Description |
+|---|---|---|---|
+| `defaultMaxRounds` | `50` | `OMP_PERSISTENT_MAX_ROUNDS` | Round cap when `persistent_start` omits `max_rounds`. |
+| `defaultMaxMinutes` | `120` | `OMP_PERSISTENT_MAX_MINUTES` | Wall-clock cap in minutes when `persistent_start` omits `max_minutes`. |
+| `maxConsecutiveErrors` | `3` | `OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS` | Consecutive errored rounds before auto-pausing. |
+| `maxParallelAgents` | `4` | `OMP_PERSISTENT_MAX_PARALLEL_AGENTS` | Maximum simultaneous specialists per `persistent_team` batch. |
+| `teamModel` | *(unset)* | `OMP_PERSISTENT_TEAM_MODEL` | Optional model override for `persistent_team` specialists: omit to use OMP's default subagent model, `"inherit"` to match the lead model, or a `provider/model` selector. |
+
+---
+
+## Safety & Limits
+
+- **Strict read-only specialists:** `persistent_team` spawns subagents via OMP's `runSubprocess` with `tools: ["read", "grep", "glob"]`, `restrictToolNames: true`, `allowRestrictedExtensionTools: false`, `enableMCP: false`, `enableIrc: false`, `enableLsp: false`, and `memory: false`, backed by a `tool_call` guard that blocks any non-read tool and reports it in `denied_tools`.
+- **Attempt accounting:** `max_agents` counts every dispatched worker attempt across all batches, including failed starts. Always inspect `needs_attention`, individual reports, and `denied_tools`.
+- **One run per session:** Starting a new run requires stopping or finishing the current active run first.
+- **Completion is model-reported:** The plugin enforces round, time, and error budgets, not semantic task verification. Always review the evidence reported in `persistent_finish`.
+- **Not a billing cap:** Round and wall-clock budgets do not cap token usage or provider spend. Use small `max_rounds` / `max_minutes` values for exploratory tasks.
+
+---
+
+## Development & Testing
+
+### Project Layout
+
+```text
+.
+├── index.ts                 # OMP ExtensionFactory: tools, /persistent command, lifecycle hooks
+├── lib/
+│   ├── types.ts             # Shared state, config, and team types
+│   ├── config.ts            # Lockfile + project overrides + env config loader
+│   ├── state.ts             # Pure state machine, round prompts, status & serialization
+│   ├── activity.ts          # Wall-clock activity guard & interruptible persistent_wait
+│   ├── team.ts              # Team validation, read-only guard, batch orchestrator
+│   └── omp-team-runner.ts   # OMP runSubprocess adapter for read-only specialists
+├── test/
+│   ├── state.test.ts        # State machine, budgets, config & restart-restore tests
+│   ├── team.test.ts         # Team guard, validation, parallel batch & failure tests
+│   ├── activity.test.ts     # Wall-clock timeout, cancellation & inbox wake tests
+│   ├── extension.test.ts    # Full mocked-host OMP extension integration tests
+│   └── host.mjs             # Live E2E test against installed `omp` binary + loopback model
+└── package.json             # OMP plugin manifest & scripts
+```
+
+### Running Tests
+
+```sh
+# Dependency-free unit & integration tests (Node 22+ or Bun)
+npm test
+
+# Live end-to-end test against your installed `omp` CLI with a local scripted loopback model
+npm run test:host
+```
+
+---
+
+## Acknowledgements
+
+Inspired by and ported from [`dsh-persistent-mode`](https://github.com/Matthew-Laplace/dsh-persistent-mode) by Matthew Laplace (originally built for DeepSeek Harness).
+
+## License
+
+MIT
