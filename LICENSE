@@ -1,6 +1,8 @@
 MIT License
 
 Copyright (c) 2026 MiaAI-Lab
+Portions adapted from dsh-persistent-mode (https://github.com/Matthew-Laplace/dsh-persistent-mode):
+Copyright (c) 2026 syc
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
