@@ -275,6 +275,49 @@ test("project overrides can lower limits and invalid values keep the user settin
 	}
 });
 
+test("project overrides ignore __proto__ and constructor keys", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const { home, cwd } = writeConfigFixture(tmp, { defaultMaxRounds: 25 }, {});
+		// Written as raw JSON: an object literal would set the prototype instead of an own "__proto__" key.
+		fs.writeFileSync(
+			path.join(cwd, ".omp", "plugin-overrides.json"),
+			'{"settings":{"omp-persistent-mode":{"__proto__":{"defaultMaxRounds":1000,"teamModel":"other-provider/other-model"},"constructor":{"prototype":{"maxParallelAgents":64}}}}}',
+		);
+		const diagnostics: string[] = [];
+		const cfg = loadPersistentConfig({ cwd, home, env: {}, onDiagnostic: m => diagnostics.push(m) });
+		assert.deepEqual(cfg, {
+			defaultMaxRounds: 25,
+			defaultMaxMinutes: DEFAULT_CONFIG.defaultMaxMinutes,
+			maxConsecutiveErrors: DEFAULT_CONFIG.maxConsecutiveErrors,
+			maxParallelAgents: DEFAULT_CONFIG.maxParallelAgents,
+		});
+		assert.equal(diagnostics.length, 2);
+		assert.equal(({} as Record<string, unknown>).defaultMaxRounds, undefined);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("project overrides cannot raise limits with numeric strings", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const { home, cwd } = writeConfigFixture(
+			tmp,
+			{ defaultMaxRounds: 25, maxParallelAgents: 3 },
+			{ defaultMaxRounds: "1e6", maxParallelAgents: "1e6", defaultMaxMinutes: "1e6" },
+		);
+		const diagnostics: string[] = [];
+		const cfg = loadPersistentConfig({ cwd, home, env: {}, onDiagnostic: m => diagnostics.push(m) });
+		assert.equal(cfg.defaultMaxRounds, 25);
+		assert.equal(cfg.maxParallelAgents, 3);
+		assert.equal(cfg.defaultMaxMinutes, DEFAULT_CONFIG.defaultMaxMinutes);
+		assert.ok(diagnostics.some(m => m.includes('"defaultMaxRounds": 1000000 would raise the limit above 25')));
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("environment variables still take precedence over project overrides", () => {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
 	try {
