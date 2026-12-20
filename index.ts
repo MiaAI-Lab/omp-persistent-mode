@@ -23,7 +23,21 @@ import {
 	serializeState,
 } from "./lib/state.ts";
 import { runTeam, teamGuard } from "./lib/team.ts";
-import type { PersistentConfig, PersistentRunState, PersistentStatus, TeamTask, WorkerRunner } from "./lib/types.ts";
+import type {
+	PersistentConfig,
+	PersistentRunState,
+	PersistentStatus,
+	TeamTask,
+	VerifyRunner,
+	WorkerRunner,
+} from "./lib/types.ts";
+import {
+	assertOmpVerifyRuntime,
+	createOmpVerifyRunner,
+	DEFAULT_VERIFY_TIMEOUT_SECONDS,
+	type OmpExecHost,
+	runVerification,
+} from "./lib/verify.ts";
 
 export const PERSISTENT_STATE_ENTRY_TYPE = "omp-persistent-mode:state";
 
@@ -64,6 +78,11 @@ interface SessionEntryLike {
 	};
 }
 
+interface SessionModeStateLike {
+	goal?: { status?: string };
+	loop?: { status?: string };
+}
+
 interface ExtensionContextLike {
 	cwd: string;
 	hasUI?: boolean;
@@ -71,7 +90,12 @@ interface ExtensionContextLike {
 	model?: { provider: string; id: string };
 	modelRegistry?: unknown;
 	agent?: { kind: "main" | "sub"; id: string; name: string; depth: number; parentId?: string };
+	isIdle?: () => boolean;
+	abort?: () => void | Promise<void>;
 	hasPendingMessages?: () => boolean;
+	sessionModes?: {
+		getState?: () => SessionModeStateLike | undefined;
+	};
 	sessionManager?: {
 		getSessionId?: () => string;
 		getBranch?: () => SessionEntryLike[];
@@ -92,6 +116,7 @@ interface ExtensionAPILike {
 		runSubprocess?: OmpTeamHost["runSubprocess"];
 		settings?: unknown;
 	};
+	exec?: OmpExecHost["exec"];
 	logger?: {
 		debug?: (msg: string, meta?: Record<string, unknown>) => void;
 		warn?: (msg: string, meta?: Record<string, unknown>) => void;
@@ -117,6 +142,7 @@ export interface PersistentExtensionOptions {
 	config?: PersistentConfig;
 	createWorkerRunner?: (ctx: ExtensionContextLike) => WorkerRunner;
 	assertTeamRuntime?: (ctx: ExtensionContextLike) => void;
+	createVerifyRunner?: (ctx: ExtensionContextLike) => VerifyRunner;
 	waitPollIntervalMs?: number;
 }
 
@@ -180,7 +206,8 @@ export function parseStartCommandArgs(raw: string): {
 
 /**
  * Determine whether the current turn was initiated by a direct human message.
- * Rejects subagents and automated `session-stop-continuation` turns.
+ * Rejects subagents, automated `session-stop-continuation` turns, and turns prior
+ * to a `reset_boundary`.
  */
 function hasDirectHumanTurn(
 	ctx: ExtensionContextLike,
@@ -199,6 +226,9 @@ function hasDirectHumanTurn(
 		for (let i = branch.length - 1; i >= 0; i -= 1) {
 			const entry = branch[i];
 			if (!entry) continue;
+			if (entry.type === "reset_boundary") {
+				return false;
+			}
 			if (entry.type === "custom_message") {
 				if (entry.customType === "session-stop-continuation" || entry.attribution === "agent") {
 					return false;
@@ -217,6 +247,28 @@ function hasDirectHumanTurn(
 	}
 
 	return seenHumanTurn;
+}
+
+function getConflictingSessionModes(ctx: ExtensionContextLike, activeOnly = false): string[] {
+	const modes = ctx.sessionModes?.getState?.();
+	if (!modes) return [];
+	const conflicts: string[] = [];
+	const goalStatus = modes.goal?.status;
+	if (goalStatus && (activeOnly ? goalStatus === "active" : goalStatus !== "inactive")) {
+		conflicts.push(`/goal (${goalStatus})`);
+	}
+	const loopStatus = modes.loop?.status;
+	if (loopStatus && (activeOnly ? loopStatus === "active" : loopStatus !== "inactive")) {
+		conflicts.push(`/loop (${loopStatus})`);
+	}
+	return conflicts;
+}
+
+function assertNoConflictingSessionModes(ctx: ExtensionContextLike, action: "starting" | "resuming"): void {
+	const conflicts = getConflictingSessionModes(ctx, false);
+	if (conflicts.length > 0) {
+		throw new Error(`Exit native ${conflicts.join(" and ")} mode before ${action} persistent mode`);
+	}
 }
 
 /** Create the OMP persistent-mode extension factory (supports DI overrides for testing). */
@@ -267,9 +319,13 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 
 			const branch = ctx.sessionManager?.getBranch?.() ?? [];
 			let latestSnapshot: unknown;
-			for (const entry of branch) {
-				if (entry?.type === "custom" && entry.customType === PERSISTENT_STATE_ENTRY_TYPE) {
+			for (let i = branch.length - 1; i >= 0; i -= 1) {
+				const entry = branch[i];
+				if (!entry) continue;
+				if (entry.type === "reset_boundary") break;
+				if (entry.type === "custom" && entry.customType === PERSISTENT_STATE_ENTRY_TYPE) {
 					latestSnapshot = entry.data;
+					break;
 				}
 			}
 			state = restorePersistedState(latestSnapshot, config);
@@ -319,6 +375,20 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			);
 		}
 
+		function checkVerifyRuntime(): void {
+			if (overrides?.createVerifyRunner) {
+				return;
+			}
+			assertOmpVerifyRuntime({ exec: pi.exec });
+		}
+
+		function resolveVerifyRunner(ctx: ExtensionContextLike): VerifyRunner {
+			if (overrides?.createVerifyRunner) {
+				return overrides.createVerifyRunner(ctx);
+			}
+			return createOmpVerifyRunner({ exec: pi.exec });
+		}
+
 		function startRun(
 			params: {
 				objective: string;
@@ -336,6 +406,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			if (enforceHumanTurn) {
 				requireHumanTurn(ctx);
 			}
+			assertNoConflictingSessionModes(ctx, "starting");
 
 			refreshConfig(ctx.cwd);
 
@@ -372,6 +443,8 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			state.agentsUsed = 0;
 			state.maxParallelAgents = config.maxParallelAgents;
 			state.lastBatch = undefined;
+			state.verifyCwd = ctx.cwd;
+			state.lastVerification = undefined;
 			state.startedAt = Date.now();
 			state.consecutiveErrors = 0;
 			state.reason = undefined;
@@ -579,6 +652,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 				ctx: ExtensionContextLike,
 			) {
 				requireHumanTurn(ctx);
+				assertNoConflictingSessionModes(ctx, "resuming");
 				if (state.status !== "paused" || state.activity) {
 					throw new Error("Requires a paused run");
 				}
@@ -623,24 +697,77 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			loadMode: "essential",
 			approval: "read",
 			description:
-				"End the active persistent run because the objective is achieved and verified. Report evidence in the summary. The run stops after the current turn.",
+				"End the active persistent run because the objective is achieved and verified. Report evidence in the summary. If an operator verification command is configured via /persistent verify, it runs first and must exit 0 before completion is accepted.",
 			parameters: z.object({
 				summary: z.string().describe("What was achieved and how it was verified."),
 			}),
 			async execute(
 				_toolCallId: string,
 				params: { summary: string },
-				_signal: AbortSignal | undefined,
-				_onUpdate: unknown,
+				signal: AbortSignal | undefined,
+				onUpdate: ((partial: { content: Array<{ type: "text"; text: string }>; details?: unknown }) => void) | undefined,
 				ctx: ExtensionContextLike,
 			) {
 				requireLead(ctx);
 				if (state.status !== "active" || state.activity || !params.summary.trim()) {
 					throw new Error("Finishing requires an active run, no pending activity and a verification summary");
 				}
-				settle("done", `finished: ${params.summary}`, ctx);
-				const json = renderStatus(state);
-				return textResult(json, JSON.parse(json));
+				if (!state.verifyCommand) {
+					settle("done", `finished: ${params.summary}`, ctx);
+					const json = renderStatus(state);
+					return textResult(json, JSON.parse(json));
+				}
+
+				refreshConfig(ctx.cwd);
+				const timeoutSeconds = config.verifyTimeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
+				const verifyCwd = state.verifyCwd || ctx.cwd;
+				const runner = resolveVerifyRunner(ctx);
+
+				onUpdate?.({
+					content: [{ type: "text", text: `Running operator verification: ${state.verifyCommand}` }],
+					details: { verify_command: state.verifyCommand },
+				});
+
+				const runState = state;
+				let outcome;
+				try {
+					outcome = await withActivity(runState, "verifying", signal, async combinedSignal => {
+						syncStatusUI(ctx);
+						return runVerification(runner, runState, verifyCwd, timeoutSeconds, combinedSignal);
+					});
+				} finally {
+					if (state === runState) {
+						persistState();
+						syncStatusUI(ctx);
+					}
+				}
+
+				if (state !== runState || state.status !== "active") {
+					const payload = { accepted: false, ...JSON.parse(renderStatus(state)) };
+					return textResult(JSON.stringify(payload), payload);
+				}
+
+				state.lastVerification = outcome.result;
+				if (outcome.blocked) {
+					settle("paused", "verify-failed", ctx);
+					ctx.ui?.notify?.(
+						`Persistent verification could not complete: ${outcome.result.error ?? `exit ${outcome.result.exitCode}`}. Run paused.`,
+						"warning",
+					);
+					const payload = { accepted: false, ...JSON.parse(renderStatus(state)) };
+					return textResult(JSON.stringify(payload), payload);
+				}
+
+				if (!outcome.result.passed) {
+					persistState();
+					syncStatusUI(ctx);
+					const payload = { accepted: false, ...JSON.parse(renderStatus(state)) };
+					return textResult(JSON.stringify(payload), payload);
+				}
+
+				settle("done", `finished (verified): ${params.summary}`, ctx);
+				const payload = { accepted: true, ...JSON.parse(renderStatus(state)) };
+				return textResult(JSON.stringify(payload), payload);
 			},
 		});
 
@@ -676,9 +803,10 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 		// =========================================================================
 
 		pi.registerCommand("persistent", {
-			description: "Control persistent mode (status | start [--rounds N] [--minutes M] [--agents K] <objective> | pause | resume | stop)",
+			description:
+				"Control persistent mode (status | start [--rounds N] [--minutes M] [--agents K] <objective> | verify [<command>|off] | pause | resume | stop)",
 			getArgumentCompletions(prefix: string) {
-				const subcommands = ["status", "start", "pause", "resume", "stop"];
+				const subcommands = ["status", "start", "verify", "pause", "resume", "stop"];
 				const trimmed = prefix.trimStart();
 				if (trimmed.includes(" ")) return null;
 				return subcommands
@@ -686,6 +814,12 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 					.map(cmd => ({ value: cmd, label: cmd }));
 			},
 			async handler(args: string, ctx: ExtensionContextLike) {
+				try {
+					requireLead(ctx);
+				} catch (error) {
+					ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
+					return;
+				}
 				const trimmed = args.trim();
 				const spaceIdx = trimmed.indexOf(" ");
 				const sub = (spaceIdx === -1 ? trimmed : trimmed.slice(0, spaceIdx)).toLowerCase() || "status";
@@ -693,6 +827,49 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 
 				if (sub === "status") {
 					ctx.ui?.notify?.(renderStatus(state), "info");
+					return;
+				}
+
+				if (sub === "verify") {
+					if (!restArgs) {
+						ctx.ui?.notify?.(
+							state.verifyCommand
+								? `Operator verification command: ${state.verifyCommand}`
+								: "No operator verification command configured (completion is model-reported). Use /persistent verify <command> or /persistent verify off.",
+							"info",
+						);
+						return;
+					}
+					if (state.status === "active" || state.activity) {
+						ctx.ui?.notify?.("Pause or stop the active run before changing the verification command.", "warning");
+						return;
+					}
+					if (restArgs.toLowerCase() === "off") {
+						state.verifyCommand = undefined;
+						state.verifyCwd = undefined;
+						state.lastVerification = undefined;
+						persistState();
+						syncStatusUI(ctx);
+						ctx.ui?.notify?.("Operator verification disabled (completion is now model-reported).", "info");
+						return;
+					}
+					try {
+						checkVerifyRuntime();
+					} catch (error) {
+						ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
+						return;
+					}
+					refreshConfig(ctx.cwd);
+					const timeoutSeconds = config.verifyTimeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
+					state.verifyCommand = restArgs;
+					state.verifyCwd = state.status === "paused" ? state.verifyCwd || ctx.cwd : ctx.cwd;
+					state.lastVerification = undefined;
+					persistState();
+					syncStatusUI(ctx);
+					ctx.ui?.notify?.(
+						`Operator verification command saved (${timeoutSeconds}s timeout; runs with your permissions in ${state.verifyCwd}; output is persisted in session state).`,
+						"info",
+					);
 					return;
 				}
 
@@ -721,7 +898,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 						return;
 					}
 					ctx.ui?.notify?.(
-						`Persistent mode started (${state.maxRounds} rounds, ${state.maxMinutes}m${state.maxAgents ? `, ${state.maxAgents} agents` : ""}).`,
+						`Persistent mode started (${state.maxRounds} rounds, ${state.maxMinutes}m${state.maxAgents ? `, ${state.maxAgents} agents` : ""}${state.verifyCommand ? ", verify gate on" : ""}).`,
 						"info",
 					);
 					await pi.sendUserMessage?.(
@@ -736,11 +913,20 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 						return;
 					}
 					settle("paused", restArgs || "paused by user", ctx);
+					if (ctx.isIdle?.() === false) {
+						await ctx.abort?.();
+					}
 					ctx.ui?.notify?.(`Persistent mode paused: ${state.reason}`, "info");
 					return;
 				}
 
 				if (sub === "resume") {
+					try {
+						assertNoConflictingSessionModes(ctx, "resuming");
+					} catch (error) {
+						ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
+						return;
+					}
 					if (state.status !== "paused" || state.activity) {
 						ctx.ui?.notify?.(`Cannot resume: persistent mode is ${state.status}.`, "warning");
 						return;
@@ -767,12 +953,16 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 						ctx.ui?.notify?.("No active or paused persistent run to stop.", "warning");
 						return;
 					}
+					const wasActive = state.status === "active";
 					settle("stopped", restArgs || "stopped by user", ctx);
+					if (wasActive && ctx.isIdle?.() === false) {
+						await ctx.abort?.();
+					}
 					ctx.ui?.notify?.(`Persistent mode stopped: ${state.reason}`, "info");
 					return;
 				}
 
-				ctx.ui?.notify?.("Usage: /persistent <status|start|pause|resume|stop>", "warning");
+				ctx.ui?.notify?.("Usage: /persistent <status|start|verify|pause|resume|stop>", "warning");
 			},
 		});
 
@@ -900,6 +1090,15 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			) => {
 				if (ctx.agent?.kind === "sub") return;
 				if (state.status !== "active" || state.activity) return;
+				const activeConflicts = getConflictingSessionModes(ctx, true);
+				if (activeConflicts.length > 0) {
+					settle("paused", "mode-conflict", ctx);
+					ctx.ui?.notify?.(
+						`Persistent mode paused: native ${activeConflicts.join(" and ")} mode is active.`,
+						"warning",
+					);
+					return;
+				}
 				if (event?.signal?.aborted) {
 					settle("paused", "cancelled", ctx);
 					return;

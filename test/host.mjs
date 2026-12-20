@@ -11,6 +11,9 @@
  *      runs a real `glob` call, and returns the report in order.
  *   5. `persistent_wait` sleeps for 1s and wakes on `"timer"`.
  *   6. `persistent_finish` ends the run cleanly with exit code 0.
+ *   7. Operator-only `/persistent verify` executes via real `pi.exec`, rejecting
+ *      premature `persistent_finish` on non-zero exit, injecting failure output
+ *      into the next `<persistent_round>`, and completing on exit 0.
  *
  * Run with: node test/host.mjs
  */
@@ -283,6 +286,157 @@ try {
 	console.log(
 		`PASS: live OMP host E2E verified (${leadReqs.length} lead turns, ${specReqs.length} specialist turns, strict read-only tools: ${JSON.stringify([...specReqs[0].tools].sort())})`,
 	);
+
+	// =========================================================================
+	// Scenario 2: Live operator-only /persistent verify via real OMP pi.exec
+	// =========================================================================
+	const verifyWorkDir = path.join(tmpDir, "verify-workspace");
+	fs.mkdirSync(verifyWorkDir, { recursive: true });
+
+	const verifyHarnessExtPath = path.join(tmpDir, "verify-harness.ts");
+	const extImportUrl = new URL("../index.ts", import.meta.url).href;
+	fs.writeFileSync(
+		verifyHarnessExtPath,
+		`import persistentMode from ${JSON.stringify(extImportUrl)};
+export default function (pi: any) {
+	let persistentCmd: any;
+	const wrapped = new Proxy(pi, {
+		get(target, prop, receiver) {
+			if (prop === "registerCommand") {
+				return (name: string, def: any) => {
+					if (name === "persistent") persistentCmd = def;
+					return target.registerCommand(name, def);
+				};
+			}
+			const value = Reflect.get(target, prop, receiver);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+	persistentMode(wrapped);
+	pi.on("session_start", async (_event: unknown, ctx: any) => {
+		if (ctx.agent?.kind === "sub") return;
+		const cmd = process.env.OMP_TEST_VERIFY_CMD;
+		if (cmd && persistentCmd) {
+			await persistentCmd.handler("verify " + cmd, ctx);
+		}
+	});
+}
+`,
+	);
+
+	const verifyReqs = [];
+	let verifyStep = 0;
+	const verifyServer = http.createServer((req, res) => {
+		let body = "";
+		req.on("data", chunk => {
+			body += chunk;
+		});
+		req.on("end", () => {
+			if (req.method !== "POST" || !req.url?.includes("/chat/completions")) {
+				res.writeHead(404, { "Content-Type": "application/json" });
+				res.end(JSON.stringify({ error: "not found" }));
+				return;
+			}
+			const payload = JSON.parse(body || "{}");
+			const messages = payload.messages || [];
+			const lastMsg = messages[messages.length - 1];
+			const lastText = flattenContent(lastMsg?.content);
+			verifyReqs.push({ lastRole: lastMsg?.role, lastText });
+
+			res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+			verifyStep += 1;
+			if (verifyStep === 1) {
+				res.end(
+					sseToolCall("v1", "persistent_start", {
+						objective: "Create ready.txt and pass verification",
+						max_rounds: 3,
+					}),
+				);
+			} else if (verifyStep === 2) {
+				res.end(sseToolCall("v2", "persistent_finish", { summary: "Premature claim before file exists" }));
+			} else if (verifyStep === 3) {
+				res.end(sseText("v3", "Verification rejected premature finish; continuing."));
+			} else if (verifyStep === 4) {
+				// Round 1 driven by real OMP session_stop after rejected persistent_finish
+				res.end(sseToolCall("v4", "write", { path: "ready.txt", content: "ok\n" }));
+			} else if (verifyStep === 5) {
+				res.end(sseToolCall("v5", "persistent_finish", { summary: "Created ready.txt and verified." }));
+			} else {
+				res.end(sseText("v6", "Verified and done."));
+			}
+		});
+	});
+
+	try {
+		await new Promise(resolve => verifyServer.listen(0, "127.0.0.1", resolve));
+		const verifyPort = verifyServer.address().port;
+		const verifyBaseUrl = `http://127.0.0.1:${verifyPort}/v1`;
+		const verifyCmd =
+			"node -e \"const fs=require('node:fs'); if(!fs.existsSync('ready.txt')){console.error('missing ready.txt'); process.exit(1);} console.log('ready.txt ok');\"";
+
+		const verifyChild = spawn(
+			"omp",
+			[
+				"--no-session",
+				"--no-extensions",
+				"--no-lsp",
+				"--extension",
+				loopbackExtPath,
+				"--extension",
+				verifyHarnessExtPath,
+				"--model",
+				"test-loopback/scripted",
+				"-p",
+				"Run persistent mode with the operator verification gate.",
+			],
+			{
+				cwd: verifyWorkDir,
+				env: {
+					...process.env,
+					OMP_TEST_BASE_URL: verifyBaseUrl,
+					OMP_TEST_VERIFY_CMD: verifyCmd,
+				},
+				stdio: ["ignore", "pipe", "pipe"],
+			},
+		);
+
+		let vStdout = "";
+		let vStderr = "";
+		verifyChild.stdout.on("data", d => {
+			vStdout += d;
+		});
+		verifyChild.stderr.on("data", d => {
+			vStderr += d;
+		});
+
+		const vExitCode = await new Promise(resolve => verifyChild.on("close", resolve));
+		assert.equal(vExitCode, 0, `verify omp exited with ${vExitCode}: ${vStderr}`);
+		assert.equal(verifyReqs.length, 6, `expected 6 verify lead requests, got ${verifyReqs.length}`);
+
+		// Premature persistent_finish was rejected by real pi.exec (exit 1)
+		const rejected = JSON.parse(verifyReqs[2].lastText);
+		assert.equal(rejected.accepted, false);
+		assert.equal(rejected.status, "active");
+		assert.equal(rejected.last_verification.exit_code, 1);
+		assert.match(rejected.last_verification.output, /missing ready\.txt/);
+
+		// Round 1 prompt surfaced the verification failure
+		assert.match(verifyReqs[3].lastText, /Operator verification gate:/);
+		assert.match(verifyReqs[3].lastText, /Last verification failed \(exit 1\):/);
+		assert.match(verifyReqs[3].lastText, /missing ready\.txt/);
+
+		// Second persistent_finish after creating ready.txt succeeded via real pi.exec (exit 0)
+		const accepted = JSON.parse(verifyReqs[5].lastText);
+		assert.equal(accepted.accepted, true);
+		assert.equal(accepted.status, "done");
+		assert.equal(accepted.last_verification.passed, true);
+		assert.match(accepted.last_verification.output, /ready\.txt ok/);
+		assert.match(vStdout, /Verified and done\./);
+
+		console.log(`PASS: live OMP /persistent verify E2E verified (${verifyReqs.length} lead turns via real pi.exec)`);
+	} finally {
+		verifyServer.close();
+	}
 } finally {
 	server.close();
 	fs.rmSync(tmpDir, { recursive: true, force: true });

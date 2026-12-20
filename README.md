@@ -15,9 +15,10 @@ Ported from [`dsh-persistent-mode`](https://github.com/Matthew-Laplace/dsh-persi
 - **Autonomous multi-round execution** — Automatically queues `<persistent_round>` continuations via OMP's `session_stop` hook whenever the lead finishes a turn with no pending user messages.
 - **Parallel read-only specialists & independent review** — Dispatch concurrent fresh-context specialists via `persistent_team`, strictly locked to `read`, `grep`, and `glob` (`restrictToolNames: true`, no MCP/IRC/LSP/extension tools, plus a defense-in-depth `tool_call` guard).
 - **Interruptible waits** — Pause between checks of external jobs (CI builds, deployments, long commands) with `persistent_wait` without burning model turns; wakes immediately on new user input or when the timer expires.
-- **Hard stop & pause guardrails** — Bounded by round cap, wall-clock deadline (enforced even mid-wait and mid-team), consecutive error threshold, max-tokens stop, and `Esc`/abort cancellation.
-- **Human-in-the-loop authority** — Only a direct human turn (or `/persistent` slash command) can start or resume a run. Automated rounds and subagents cannot start or resume persistent mode.
-- **Restart-safe session persistence** — Persists state snapshots into OMP's session branch history and restores previously active runs as `paused (restarted)` on restart/resume so autonomous turns never silently resume without your confirmation.
+- **Hard stop & pause guardrails** — Bounded by round cap, wall-clock deadline (enforced even mid-wait, mid-team, and mid-verify), consecutive error threshold, max-tokens stop, native `/goal`/`/loop` conflict checks, and `Esc`/abort cancellation.
+- **Optional operator-only verification gate** — Configure `/persistent verify <command>` before starting (or while paused) so `persistent_finish` runs your fixed check and only accepts completion on exit `0`. No model tool can alter or bypass it.
+- **Human-in-the-loop authority** — Only a direct human turn (or `/persistent` slash command) can start or resume a run. Automated rounds, subagents, and pre-`reset_boundary` turns cannot start or resume persistent mode.
+- **Restart-safe session persistence** — Persists state snapshots into OMP's session branch history (respecting `reset_boundary` entries) and restores previously active runs as `paused (restarted)` on restart/resume so autonomous turns never silently resume without your confirmation.
 - **Interactive controls** — Full `/persistent` slash command with tab completion and a live TUI status bar indicator.
 - **Zero runtime dependencies** — Pure TypeScript/ESM, runs directly under OMP's embedded Bun runtime and passes unit tests on Node 22+ or Bun.
 
@@ -100,12 +101,22 @@ Control persistent mode directly in interactive sessions:
 ```text
 /persistent status
 /persistent start [--rounds N] [--minutes M] [--agents K] <objective>
+/persistent verify [<command> | off]
 /persistent pause [reason]
 /persistent resume
 /persistent stop [reason]
 ```
 
 Short flags are also supported: `-r` (`--rounds`), `-m` (`--minutes`), `-a` (`--agents`).
+
+To gate completion on an independent shell check (instead of model-reported `persistent_finish` alone), configure it while idle or paused:
+
+```text
+/persistent verify npm test
+/persistent start --rounds 10 Fix the failing parser tests
+```
+
+The command runs via OMP's host `exec` with your permissions in the run's working directory (default `30s` timeout, clamped to remaining run budget). Non-zero exits keep the run active and surface the failure output on the next round; timeouts or unlaunchable commands (`126`/`127`/spawn error) pause the run as `verify-failed`. `/persistent verify off` disables the gate. Do not configure commands that print secrets, as truncated output is persisted in session state.
 
 ### Team Workflow Example
 
@@ -156,7 +167,7 @@ All 8 tools are registered with `loadMode: "essential"` on the lead agent and au
 | `persistent_pause` | `reason` | Pause automatic rounds without discarding the objective. The wall clock keeps running. |
 | `persistent_resume` | *(none)* | Resume a paused run on a direct human turn if budget remains. |
 | `persistent_status` | *(none)* | Return JSON status, objective, round progress, elapsed/remaining budgets, and last team batch. |
-| `persistent_finish` | `summary` | Mark the run `done` with verification evidence and stop continuing after the current turn. |
+| `persistent_finish` | `summary` | Mark the run `done` with verification evidence and stop continuing after the current turn. If `/persistent verify` is configured, runs that command first and only completes on exit `0`. |
 | `persistent_stop` | `reason` | End the run early (`stopped`) and hand the decision back to the user. |
 
 ---
@@ -167,15 +178,17 @@ A persistent run automatically stops or pauses when any of the following occur:
 
 | Condition | Resulting Status | Reason |
 |---|---|---|
-| Model calls `persistent_finish(summary)` | `done` | `finished: <summary>` |
-| Model calls `persistent_stop(reason)` | `stopped` | `<reason>` |
-| Model calls `persistent_pause(reason)` or `/persistent pause` | `paused` | `<reason>` |
+| Model calls `persistent_finish(summary)` (and passes `/persistent verify` if configured) | `done` | `finished: <summary>` / `finished (verified): <summary>` |
+| Model calls `persistent_stop(reason)` or `/persistent stop` (aborts active lead turn) | `stopped` | `<reason>` |
+| Model calls `persistent_pause(reason)` or `/persistent pause` (aborts active lead turn) | `paused` | `<reason>` |
 | Round cap exceeded (`round > max_rounds`) | `paused` | `round-limit` |
-| Wall-clock budget elapsed (checked between rounds and during `persistent_wait` / `persistent_team`) | `paused` | `time-limit` |
+| Wall-clock budget elapsed (checked between rounds and during `persistent_wait` / `persistent_team` / verification) | `paused` | `time-limit` |
 | Consecutive failed rounds reach `maxConsecutiveErrors` (default `3`) | `paused` | `error` |
 | Turn ends on max output tokens (`stopReason === "length"`) | `paused` | `max-tokens` |
 | User cancels/aborts the turn (`Esc` / abort signal) | `paused` | `cancelled` |
 | OMP process restarts or session is resumed while active | `paused` | `restarted` |
+| Native OMP `/goal` or `/loop` becomes active during a run | `paused` | `mode-conflict` |
+| Operator verification command times out or cannot execute (`126`/`127`/spawn error) | `paused` | `verify-failed` |
 | Worker cleanup fails during `persistent_team` | `paused` | `worker-cleanup-failed` |
 
 If you send a message while a run is active, `persistent_wait` wakes immediately and `session_stop` yields so your message is handled first.
@@ -221,6 +234,7 @@ omp plugin config set omp-persistent-mode teamModel inherit
 | `maxConsecutiveErrors` | `3` | `OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS` | Consecutive errored rounds before auto-pausing. |
 | `maxParallelAgents` | `4` | `OMP_PERSISTENT_MAX_PARALLEL_AGENTS` | Maximum simultaneous specialists per `persistent_team` batch. |
 | `teamModel` | *(unset)* | `OMP_PERSISTENT_TEAM_MODEL` | Optional model override for `persistent_team` specialists: omit to use OMP's default subagent model, `"inherit"` to match the lead model, or a `provider/model` selector. |
+| `verifyTimeoutSeconds` | `30` | `OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS` | Timeout in seconds for an operator-configured `/persistent verify` command (also clamped to remaining run budget). |
 
 ---
 
@@ -229,7 +243,8 @@ omp plugin config set omp-persistent-mode teamModel inherit
 - **Strict read-only specialists:** `persistent_team` spawns subagents via OMP's `runSubprocess` with `tools: ["read", "grep", "glob"]`, `restrictToolNames: true`, `allowRestrictedExtensionTools: false`, `enableMCP: false`, `enableIrc: false`, `enableLsp: false`, and `memory: false`, backed by a `tool_call` guard that blocks any non-read tool and reports it in `denied_tools`.
 - **Attempt accounting:** `max_agents` counts every dispatched worker attempt across all batches, including failed starts. Always inspect `needs_attention`, individual reports, and `denied_tools`.
 - **One run per session:** Starting a new run requires stopping or finishing the current active run first.
-- **Completion is model-reported:** The plugin enforces round, time, and error budgets, not semantic task verification. Always review the evidence reported in `persistent_finish`.
+- **Completion verification:** By default, completion is model-reported — review the evidence in `persistent_finish`. For an independent gate, configure `/persistent verify <command>` (operator slash command only; never writable by model tools or project override files).
+- **Mode isolation:** Persistent mode refuses to start or resume while native OMP `/goal` or `/loop` is active/paused, and pauses (`mode-conflict`) if one becomes active mid-run.
 - **Not a billing cap:** Round and wall-clock budgets do not cap token usage or provider spend. Use small `max_rounds` / `max_minutes` values for exploratory tasks.
 
 ---
@@ -247,11 +262,13 @@ omp plugin config set omp-persistent-mode teamModel inherit
 │   ├── state.ts             # Pure state machine, round prompts, status & serialization
 │   ├── activity.ts          # Wall-clock activity guard & interruptible persistent_wait
 │   ├── team.ts              # Team validation, read-only guard, batch orchestrator
-│   └── omp-team-runner.ts   # OMP runSubprocess adapter for read-only specialists
+│   ├── omp-team-runner.ts   # OMP runSubprocess adapter for read-only specialists
+│   └── verify.ts            # Operator-only verification command runner & result classifier
 ├── test/
 │   ├── state.test.ts        # State machine, budgets, config & restart-restore tests
 │   ├── team.test.ts         # Team guard, validation, parallel batch & failure tests
 │   ├── activity.test.ts     # Wall-clock timeout, cancellation & inbox wake tests
+│   ├── verify.test.ts       # Operator verification runner & exit/timeout classification tests
 │   ├── extension.test.ts    # Full mocked-host OMP extension integration tests
 │   └── host.mjs             # Live E2E test against installed `omp` binary + loopback model
 └── package.json             # OMP plugin manifest & scripts

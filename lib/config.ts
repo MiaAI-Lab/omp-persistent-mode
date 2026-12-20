@@ -51,6 +51,12 @@ function parsePositiveInt(value: unknown, fallback: number): number {
 	return fallback;
 }
 
+function parseOptionalPositiveInt(value: unknown): number | undefined {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isSafeInteger(num) && num >= 1) return num;
+	return undefined;
+}
+
 function parsePositiveNumber(value: unknown, fallback: number): number {
 	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
 	if (typeof num === "number" && Number.isFinite(num) && num > 0 && Number.isFinite(num * 60_000)) {
@@ -106,8 +112,12 @@ export function loadPersistentConfig(options?: {
 	if (env.OMP_PERSISTENT_TEAM_MODEL !== undefined) {
 		merged.teamModel = env.OMP_PERSISTENT_TEAM_MODEL;
 	}
+	if (env.OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS !== undefined) {
+		merged.verifyTimeoutSeconds = env.OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS;
+	}
 
 	const teamModel = typeof merged.teamModel === "string" && merged.teamModel.trim() ? merged.teamModel.trim() : undefined;
+	const verifyTimeoutSeconds = parseOptionalPositiveInt(merged.verifyTimeoutSeconds);
 
 	return {
 		defaultMaxRounds: parsePositiveInt(merged.defaultMaxRounds, DEFAULT_CONFIG.defaultMaxRounds),
@@ -115,5 +125,6 @@ export function loadPersistentConfig(options?: {
 		maxConsecutiveErrors: parsePositiveInt(merged.maxConsecutiveErrors, DEFAULT_CONFIG.maxConsecutiveErrors),
 		maxParallelAgents: parsePositiveInt(merged.maxParallelAgents, DEFAULT_CONFIG.maxParallelAgents),
 		...(teamModel ? { teamModel } : {}),
+		...(verifyTimeoutSeconds !== undefined ? { verifyTimeoutSeconds } : {}),
 	};
 }
