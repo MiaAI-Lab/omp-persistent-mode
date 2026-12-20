@@ -11,11 +11,21 @@ export interface PersistentConfig {
 	maxConsecutiveErrors: number;
 	maxParallelAgents: number;
 	teamModel?: string;
+	verifyTimeoutSeconds?: number;
 }
 
 export type PersistentStatus = "idle" | "active" | "paused" | "done" | "stopped";
 
-export type ActivityKind = "team" | "waiting";
+export type ActivityKind = "team" | "waiting" | "verifying";
+
+export interface VerificationResult {
+	passed: boolean;
+	exitCode: number;
+	output: string;
+	checkedAt: number;
+	timedOut?: boolean;
+	error?: string;
+}
 
 export interface PersistentActivity {
 	kind: ActivityKind;
@@ -42,6 +52,9 @@ export interface PersistentRunState {
 	agentsUsed: number;
 	maxParallelAgents: number;
 	lastBatch?: BatchSummaryEntry[];
+	verifyCommand?: string;
+	verifyCwd?: string;
+	lastVerification?: VerificationResult;
 	startedAt: number;
 	consecutiveErrors: number;
 	reason?: string;
@@ -61,6 +74,9 @@ export interface PersistedStateSnapshot {
 	agentsUsed: number;
 	maxParallelAgents: number;
 	lastBatch?: BatchSummaryEntry[];
+	verifyCommand?: string;
+	verifyCwd?: string;
+	lastVerification?: VerificationResult;
 	startedAt: number;
 	consecutiveErrors: number;
 	reason?: string;
@@ -117,3 +133,19 @@ export interface WorkerExecutionOutcome {
 }
 
 export type WorkerRunner = (request: WorkerExecutionRequest) => Promise<WorkerExecutionOutcome>;
+
+export interface VerifyExecutionRequest {
+	command: string;
+	cwd: string;
+	timeoutMs: number;
+	signal: AbortSignal;
+}
+
+export interface VerifyExecutionOutcome {
+	code: number;
+	stdout: string;
+	stderr: string;
+	killed?: boolean;
+}
+
+export type VerifyRunner = (request: VerifyExecutionRequest) => Promise<VerifyExecutionOutcome>;

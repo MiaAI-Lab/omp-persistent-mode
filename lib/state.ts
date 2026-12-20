@@ -1,4 +1,9 @@
-import type { PersistedStateSnapshot, PersistentConfig, PersistentRunState } from "./types.ts";
+import type {
+	PersistedStateSnapshot,
+	PersistentConfig,
+	PersistentRunState,
+	VerificationResult,
+} from "./types.ts";
 
 /** Create a fresh idle run state initialized from config defaults. */
 export function createIdleState(config: PersistentConfig): PersistentRunState {
@@ -13,6 +18,9 @@ export function createIdleState(config: PersistentConfig): PersistentRunState {
 		agentsUsed: 0,
 		maxParallelAgents: config.maxParallelAgents,
 		lastBatch: undefined,
+		verifyCommand: undefined,
+		verifyCwd: undefined,
+		lastVerification: undefined,
 		startedAt: 0,
 		consecutiveErrors: 0,
 		reason: undefined,
@@ -33,12 +41,25 @@ export function renderRoundPrompt(state: PersistentRunState, round: number, now 
 				`Previous batch: ${JSON.stringify(state.lastBatch ?? [])}`,
 			].join("\n")
 		: "";
+	const verify = state.verifyCommand
+		? [
+				`Operator verification gate: ${JSON.stringify(state.verifyCommand)}`,
+				"persistent_finish runs this operator command and only completes if it exits 0. You cannot change or bypass it.",
+				...(state.lastVerification && !state.lastVerification.passed
+					? [
+							`Last verification failed (exit ${state.lastVerification.exitCode}):`,
+							[state.lastVerification.error, state.lastVerification.output].filter(Boolean).join("\n") || "(no output)",
+						]
+					: []),
+			].join("\n")
+		: "";
+	const extra = [team, verify].filter(Boolean).join("\n");
 
 	return `<persistent_round>
 Objective: ${JSON.stringify(state.objective)}
 Round: ${round}/${state.maxRounds}
 Elapsed: ${elapsedMinutes}m of a ${state.maxMinutes}m budget (${remainingMinutes}m left)
-${team}
+${extra}
 
 Continue working toward the objective in this same session. Treat the current workspace, tool results, and durable session state as authoritative; inspect them instead of assuming earlier narration is still current.
 
@@ -65,10 +86,24 @@ export function nextRoundDecision(state: PersistentRunState, round: number, now 
 	return undefined;
 }
 
+function renderVerification(result: VerificationResult): Record<string, unknown> {
+	return {
+		passed: result.passed,
+		exit_code: result.exitCode,
+		output: result.output,
+		checked_at: result.checkedAt,
+		...(result.timedOut ? { timed_out: true } : {}),
+		...(result.error !== undefined ? { error: result.error } : {}),
+	};
+}
+
 /** Compact JSON snapshot shared by every tool result. */
 export function renderStatus(state: PersistentRunState | undefined, now = Date.now()): string {
 	if (state === undefined || state.status === "idle") {
-		return JSON.stringify({ status: "idle" });
+		return JSON.stringify({
+			status: "idle",
+			...(state?.verifyCommand ? { verify_command: state.verifyCommand } : {}),
+		});
 	}
 	const elapsedMinutes = Math.max(0, Math.round((now - state.startedAt) / 60_000));
 	return JSON.stringify({
@@ -89,13 +124,18 @@ export function renderStatus(state: PersistentRunState | undefined, now = Date.n
 					last_batch: state.lastBatch,
 				}
 			: {}),
+		...(state.verifyCommand ? { verify_command: state.verifyCommand } : {}),
+		...(state.lastVerification ? { last_verification: renderVerification(state.lastVerification) } : {}),
 		...(state.reason === undefined ? {} : { reason: state.reason }),
 	});
 }
 
-/** Concise one-line status text for OMP's TUI status bar. Returns undefined when idle. */
+/** Concise one-line status text for OMP's TUI status bar. Returns undefined when idle with no verifier. */
 export function formatStatusLine(state: PersistentRunState | undefined, now = Date.now()): string | undefined {
-	if (!state || state.status === "idle") return undefined;
+	if (!state) return undefined;
+	if (state.status === "idle") {
+		return state.verifyCommand ? "persistent [verify configured]" : undefined;
+	}
 	const elapsedMinutes = Math.max(0, Math.round((now - state.startedAt) / 60_000));
 	const minutesLeft = Math.max(0, Math.round(state.maxMinutes - elapsedMinutes));
 	const parts: string[] = [];
@@ -112,6 +152,9 @@ export function formatStatusLine(state: PersistentRunState | undefined, now = Da
 	if (state.maxAgents > 0) {
 		parts.push(`agents ${state.maxAgents - state.agentsUsed}/${state.maxAgents}`);
 	}
+	if (state.verifyCommand) {
+		parts.push("verify");
+	}
 
 	return parts.join(" · ");
 }
@@ -119,6 +162,29 @@ export function formatStatusLine(state: PersistentRunState | undefined, now = Da
 function truncate(text: string, maxLen: number): string {
 	const oneLine = text.replace(/\s+/g, " ").trim();
 	return oneLine.length > maxLen ? `${oneLine.slice(0, maxLen - 1)}…` : oneLine;
+}
+
+function parseVerificationResult(raw: unknown): VerificationResult | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+	const data = raw as Partial<VerificationResult>;
+	if (
+		typeof data.passed !== "boolean" ||
+		typeof data.exitCode !== "number" ||
+		!Number.isSafeInteger(data.exitCode) ||
+		typeof data.output !== "string" ||
+		typeof data.checkedAt !== "number" ||
+		!Number.isFinite(data.checkedAt)
+	) {
+		return undefined;
+	}
+	return {
+		passed: data.passed,
+		exitCode: data.exitCode,
+		output: data.output,
+		checkedAt: data.checkedAt,
+		...(typeof data.timedOut === "boolean" && data.timedOut ? { timedOut: true } : {}),
+		...(typeof data.error === "string" && data.error.length > 0 ? { error: data.error } : {}),
+	};
 }
 
 /** Serialize durable fields of a run state for session history persistence. */
@@ -135,6 +201,9 @@ export function serializeState(state: PersistentRunState): PersistedStateSnapsho
 		agentsUsed: state.agentsUsed,
 		maxParallelAgents: state.maxParallelAgents,
 		...(state.lastBatch !== undefined ? { lastBatch: state.lastBatch } : {}),
+		...(state.verifyCommand !== undefined ? { verifyCommand: state.verifyCommand } : {}),
+		...(state.verifyCwd !== undefined ? { verifyCwd: state.verifyCwd } : {}),
+		...(state.lastVerification !== undefined ? { lastVerification: state.lastVerification } : {}),
 		startedAt: state.startedAt,
 		consecutiveErrors: state.consecutiveErrors,
 		...(state.reason !== undefined ? { reason: state.reason } : {}),
@@ -158,7 +227,17 @@ export function restorePersistedState(
 	if (data.version !== 1) return base;
 	const validStatuses = new Set(["idle", "active", "paused", "done", "stopped"]);
 	if (typeof data.status !== "string" || !validStatuses.has(data.status)) return base;
-	if (data.status === "idle") return base;
+
+	const verifyCommand =
+		typeof data.verifyCommand === "string" && data.verifyCommand.trim().length > 0
+			? data.verifyCommand.trim()
+			: undefined;
+	const verifyCwd =
+		typeof data.verifyCwd === "string" && data.verifyCwd.trim().length > 0 ? data.verifyCwd.trim() : undefined;
+
+	if (data.status === "idle") {
+		return verifyCommand ? { ...base, verifyCommand, ...(verifyCwd ? { verifyCwd } : {}) } : base;
+	}
 
 	const wasActive = data.status === "active";
 	return {
@@ -194,6 +273,9 @@ export function restorePersistedState(
 				? data.maxParallelAgents
 				: config.maxParallelAgents,
 		lastBatch: Array.isArray(data.lastBatch) ? data.lastBatch : undefined,
+		verifyCommand,
+		verifyCwd,
+		lastVerification: parseVerificationResult(data.lastVerification),
 		startedAt: typeof data.startedAt === "number" && Number.isFinite(data.startedAt) ? data.startedAt : 0,
 		consecutiveErrors:
 			typeof data.consecutiveErrors === "number" &&

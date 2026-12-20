@@ -174,7 +174,63 @@ test("loadPersistentConfig merges lockfile, project overrides, and env vars", ()
 			maxConsecutiveErrors: 5,
 			maxParallelAgents: 2,
 		});
+
+		const cfgWithVerify = loadPersistentConfig({
+			cwd,
+			home,
+			env: { OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS: "45" },
+		});
+		assert.equal(cfgWithVerify.verifyTimeoutSeconds, 45);
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
+});
+
+test("verification gate state serializes, restores across idle snapshots, and renders in prompts/status", () => {
+	const startedAt = 1_000_000;
+	const idleWithVerify = {
+		...createIdleState(DEFAULT_CONFIG),
+		verifyCommand: "npm test",
+	};
+	assert.deepEqual(JSON.parse(renderStatus(idleWithVerify)), {
+		status: "idle",
+		verify_command: "npm test",
+	});
+	assert.equal(formatStatusLine(idleWithVerify), "persistent [verify configured]");
+	const restoredIdle = restorePersistedState(serializeState(idleWithVerify), DEFAULT_CONFIG);
+	assert.equal(restoredIdle.status, "idle");
+	assert.equal(restoredIdle.verifyCommand, "npm test");
+
+	const activeWithFailure = {
+		...idleWithVerify,
+		objective: "Fix tests",
+		status: "active" as const,
+		rounds: 1,
+		maxRounds: 5,
+		maxMinutes: 30,
+		startedAt,
+		verifyCwd: "/tmp/repo",
+		lastVerification: {
+			passed: false,
+			exitCode: 1,
+			output: "FAIL parser.test.ts",
+			checkedAt: startedAt + 60_000,
+		},
+	};
+	const prompt = renderRoundPrompt(activeWithFailure, 2, startedAt + 120_000);
+	assert.match(prompt, /Operator verification gate: "npm test"/);
+	assert.match(prompt, /Last verification failed \(exit 1\):/);
+	assert.match(prompt, /FAIL parser\.test\.ts/);
+
+	const status = JSON.parse(renderStatus(activeWithFailure, startedAt + 120_000));
+	assert.equal(status.verify_command, "npm test");
+	assert.equal(status.last_verification.exit_code, 1);
+	assert.equal(formatStatusLine(activeWithFailure, startedAt + 120_000), "persistent: r1/5 · 28m left · verify");
+
+	const restoredActive = restorePersistedState(serializeState(activeWithFailure), DEFAULT_CONFIG);
+	assert.equal(restoredActive.status, "paused");
+	assert.equal(restoredActive.reason, "restarted");
+	assert.equal(restoredActive.verifyCommand, "npm test");
+	assert.equal(restoredActive.verifyCwd, "/tmp/repo");
+	assert.deepEqual(restoredActive.lastVerification, activeWithFailure.lastVerification);
 });

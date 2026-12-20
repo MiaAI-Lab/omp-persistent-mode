@@ -62,6 +62,13 @@
       "teamModel": {
         "type": "string",
         "description": "Optional model override for persistent_team specialists ('inherit' to match the lead model, or a provider/model selector)."
+      },
+      "verifyTimeoutSeconds": {
+        "type": "number",
+        "default": 30,
+        "min": 1,
+        "step": 1,
+        "description": "Timeout in seconds for an operator-configured /persistent verify command."
       }
     }
   }

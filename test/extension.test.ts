@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPersistentModeExtension, parseStartCommandArgs, PERSISTENT_STATE_ENTRY_TYPE } from "../index.ts";
-import type { PersistentConfig, WorkerRunner } from "../lib/types.ts";
+import type { PersistentConfig, VerifyRunner, WorkerRunner } from "../lib/types.ts";
 
 /** Minimal in-memory mock of OMP's ExtensionAPI and ExtensionContext for end-to-end tests. */
 function createMockOmpHarness(options?: {
 	config?: PersistentConfig;
 	workerRunner?: WorkerRunner;
+	verifyRunner?: VerifyRunner;
 	waitPollIntervalMs?: number;
 }) {
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
@@ -31,6 +32,12 @@ function createMockOmpHarness(options?: {
 		"persistent_stop",
 	];
 	let pendingMessages = false;
+	let idle = true;
+	let abortCalls = 0;
+	let sessionModesState = {
+		goal: { status: "inactive" as "inactive" | "active" | "paused" },
+		loop: { status: "inactive" as "inactive" | "active" | "paused" },
+	};
 
 	const schemaNode = () => ({
 		describe: () => schemaNode(),
@@ -74,7 +81,14 @@ function createMockOmpHarness(options?: {
 		cwd: "/tmp/project",
 		hasUI: true,
 		agent: { kind: "main" as const, id: "main", name: "main", depth: 0 },
+		isIdle: () => idle,
+		abort: () => {
+			abortCalls += 1;
+		},
 		hasPendingMessages: () => pendingMessages,
+		sessionModes: {
+			getState: () => structuredClone(sessionModesState),
+		},
 		ui: {
 			notify: (message: string, level?: string) => notifications.push({ message, level }),
 			setStatus: (_key: string, text: string | undefined) => statusHistory.push(text),
@@ -93,6 +107,7 @@ function createMockOmpHarness(options?: {
 			maxParallelAgents: 2,
 		},
 		createWorkerRunner: options?.workerRunner ? () => options.workerRunner! : undefined,
+		createVerifyRunner: options?.verifyRunner ? () => options.verifyRunner! : undefined,
 		waitPollIntervalMs: options?.waitPollIntervalMs ?? 20,
 	});
 	ext(pi as any);
@@ -145,6 +160,17 @@ function createMockOmpHarness(options?: {
 		notifications,
 		statusHistory,
 		getActiveTools: () => activeTools,
+		getAbortCalls: () => abortCalls,
+		setIdle: (v: boolean) => {
+			idle = v;
+		},
+		setSessionModes: (next: {
+			goal?: "inactive" | "active" | "paused";
+			loop?: "inactive" | "active" | "paused";
+		}) => {
+			if (next.goal !== undefined) sessionModesState.goal.status = next.goal;
+			if (next.loop !== undefined) sessionModesState.loop.status = next.loop;
+		},
 		setPendingMessages: (v: boolean) => {
 			pendingMessages = v;
 		},
@@ -333,4 +359,217 @@ test("/persistent slash command and branch restore work end-to-end", async () =>
 	const stopped = await h.callTool("persistent_status");
 	assert.equal(stopped.status, "stopped");
 	assert.equal(stopped.reason, "done for now");
+});
+
+test("blocks conflicts with native OMP /goal and /loop modes on start, resume, and session_stop", async () => {
+	const h = createMockOmpHarness();
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Start persistent mode");
+
+	// Active or paused /goal or /loop blocks persistent_start and /persistent start
+	h.setSessionModes({ goal: "active" });
+	await assert.rejects(
+		() => h.callTool("persistent_start", { objective: "Fix bugs" }),
+		/Exit native \/goal \(active\) mode before starting persistent mode/,
+	);
+
+	const cmd = h.commands.get("persistent");
+	await cmd.handler("start Fix bugs", h.mainCtx);
+	assert.equal((await h.callTool("persistent_status")).status, "idle");
+	assert.match(h.notifications.at(-1)?.message ?? "", /Exit native \/goal \(active\)/);
+
+	h.setSessionModes({ goal: "inactive", loop: "paused" });
+	await assert.rejects(
+		() => h.callTool("persistent_start", { objective: "Fix bugs" }),
+		/Exit native \/loop \(paused\) mode before starting persistent mode/,
+	);
+
+	// Starts cleanly once native modes are inactive
+	h.setSessionModes({ loop: "inactive" });
+	await h.callTool("persistent_start", { objective: "Fix bugs", max_rounds: 5 });
+
+	// If /goal becomes active mid-run, session_stop pauses persistent mode as mode-conflict
+	h.setSessionModes({ goal: "active" });
+	const stopDecision = await h.simulateSessionStop("stop");
+	assert.equal(stopDecision, undefined);
+	const paused = await h.callTool("persistent_status");
+	assert.equal(paused.status, "paused");
+	assert.equal(paused.reason, "mode-conflict");
+
+	// Resuming while /goal is still active is rejected for both tool and slash command
+	await h.simulateHumanPrompt("Resume now");
+	await assert.rejects(
+		() => h.callTool("persistent_resume"),
+		/Exit native \/goal \(active\) mode before resuming persistent mode/,
+	);
+	await cmd.handler("resume", h.mainCtx);
+	assert.equal((await h.callTool("persistent_status")).status, "paused");
+
+	// Once /goal exits, resume succeeds
+	h.setSessionModes({ goal: "inactive" });
+	const resumed = await h.callTool("persistent_resume");
+	assert.equal(resumed.status, "active");
+});
+
+test("reset_boundary clears prior state on restore and blocks stale human-turn attribution", async () => {
+	const h = createMockOmpHarness({
+		verifyRunner: async () => ({ code: 0, stdout: "ok", stderr: "" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+
+	const cmd = h.commands.get("persistent");
+	await cmd.handler("verify npm test", h.mainCtx);
+	await h.simulateHumanPrompt("Work on feature");
+	await h.callTool("persistent_start", { objective: "Old objective", max_rounds: 5 });
+
+	// A reset_boundary in the branch must prevent resurrecting pre-reset run state or verifier
+	h.branch.push({ type: "reset_boundary" });
+	await h.emit("session_start", { type: "session_start" });
+	assert.deepEqual(await h.callTool("persistent_status"), { status: "idle" });
+
+	// Pre-reset human message before reset_boundary cannot authorize persistent_start
+	await assert.rejects(
+		() => h.callTool("persistent_start", { objective: "Should fail without post-reset prompt" }),
+		/direct human message/,
+	);
+
+	// A new human prompt after reset_boundary authorizes a fresh run
+	await h.simulateHumanPrompt("Start fresh post-reset");
+	const fresh = await h.callTool("persistent_start", { objective: "Fresh objective", max_rounds: 3 });
+	assert.equal(fresh.status, "active");
+	assert.equal(fresh.verify_command, undefined);
+});
+
+test("/persistent pause and /persistent stop abort an in-flight lead turn without clobbering reason", async () => {
+	const h = createMockOmpHarness();
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Start long task");
+	await h.callTool("persistent_start", { objective: "Long refactor", max_rounds: 5 });
+
+	const cmd = h.commands.get("persistent");
+
+	// Busy lead turn: /persistent pause aborts the turn and keeps the user's reason
+	h.setIdle(false);
+	await cmd.handler("pause taking a look", h.mainCtx);
+	assert.equal(h.getAbortCalls(), 1);
+	await h.emit("agent_end", {
+		type: "agent_end",
+		messages: [{ role: "assistant", stopReason: "aborted", timestamp: 1234 }],
+	});
+	let st = await h.callTool("persistent_status");
+	assert.equal(st.status, "paused");
+	assert.equal(st.reason, "taking a look");
+
+	// Already paused while busy on an unrelated turn: /persistent stop does NOT abort the unrelated turn
+	await cmd.handler("stop done with old run", h.mainCtx);
+	assert.equal(h.getAbortCalls(), 1);
+	st = await h.callTool("persistent_status");
+	assert.equal(st.status, "stopped");
+	assert.equal(st.reason, "done with old run");
+
+	// New active run while idle: /persistent pause does not call abort unnecessarily
+	h.setIdle(true);
+	await h.simulateHumanPrompt("Start second run");
+	await h.callTool("persistent_start", { objective: "Second task", max_rounds: 5 });
+	await cmd.handler("pause idle pause", h.mainCtx);
+	assert.equal(h.getAbortCalls(), 1);
+
+	// Active run while busy: /persistent stop DOES abort the active lead turn
+	await h.simulateHumanPrompt("Resume second run");
+	await h.callTool("persistent_resume");
+	h.setIdle(false);
+	await cmd.handler("stop abort active", h.mainCtx);
+	assert.equal(h.getAbortCalls(), 2);
+
+	// Model-initiated persistent_pause / persistent_stop tools never call ctx.abort()
+	await h.simulateHumanPrompt("Start third run");
+	await h.callTool("persistent_start", { objective: "Third task", max_rounds: 5 });
+	await h.callTool("persistent_pause", { reason: "model pause" });
+	await h.callTool("persistent_stop", { reason: "model stop" });
+	assert.equal(h.getAbortCalls(), 2);
+});
+
+test("operator-only /persistent verify gate blocks premature finish, surfaces failure, and completes on exit 0", async () => {
+	let verifyBehavior: "fail" | "pass" | "timeout" | "missing" = "fail";
+	const seenCommands: string[] = [];
+
+	const h = createMockOmpHarness({
+		verifyRunner: async req => {
+			seenCommands.push(req.command);
+			if (verifyBehavior === "fail") {
+				return { code: 1, stdout: "", stderr: "1 test failed: parser.test.ts" };
+			}
+			if (verifyBehavior === "timeout") {
+				return { code: -1, stdout: "", stderr: "", killed: true };
+			}
+			if (verifyBehavior === "missing") {
+				return { code: 127, stdout: "", stderr: "not found" };
+			}
+			return { code: 0, stdout: "all tests passed", stderr: "" };
+		},
+	});
+	await h.emit("session_start", { type: "session_start" });
+
+	const cmd = h.commands.get("persistent");
+	const completions = cmd.getArgumentCompletions("v");
+	assert.deepEqual(completions, [{ value: "verify", label: "verify" }]);
+
+	// Subagents cannot invoke /persistent
+	const subCtx = {
+		...h.mainCtx,
+		agent: { kind: "sub" as const, id: "sub-1", name: "worker", depth: 1, parentId: "main" },
+	};
+	await cmd.handler("verify off", subCtx);
+	assert.match(h.notifications.at(-1)?.message ?? "", /Only the lead/);
+
+	// Configure verification while idle and verify persistence across restart
+	await cmd.handler("verify npm test", h.mainCtx);
+	await h.emit("session_start", { type: "session_start" });
+	assert.deepEqual(await h.callTool("persistent_status"), {
+		status: "idle",
+		verify_command: "npm test",
+	});
+
+	// Start run; cannot change verifier while active
+	await h.simulateHumanPrompt("Fix parser tests");
+	await h.callTool("persistent_start", { objective: "Make npm test pass", max_rounds: 5 });
+	await cmd.handler("verify true", h.mainCtx);
+	assert.match(h.notifications.at(-1)?.message ?? "", /Pause or stop the active run/);
+	assert.equal((await h.callTool("persistent_status")).verify_command, "npm test");
+
+	// Failing verification rejects persistent_finish and keeps run active
+	const rejected = await h.callTool("persistent_finish", { summary: "Claimed done early" });
+	assert.equal(rejected.accepted, false);
+	assert.equal(rejected.status, "active");
+	assert.equal(rejected.last_verification.exit_code, 1);
+	assert.deepEqual(seenCommands, ["npm test"]);
+
+	// Next session_stop round includes the failed verification output
+	const nextRound = await h.simulateSessionStop("stop");
+	assert.equal(nextRound?.decision, "block");
+	assert.match(nextRound?.reason ?? "", /Operator verification gate: "npm test"/);
+	assert.match(nextRound?.reason ?? "", /Last verification failed \(exit 1\)/);
+	assert.match(nextRound?.reason ?? "", /parser\.test\.ts/);
+
+	// Timeout/missing pauses as verify-failed instead of busy-looping
+	verifyBehavior = "timeout";
+	const blockedTimeout = await h.callTool("persistent_finish", { summary: "Retry" });
+	assert.equal(blockedTimeout.accepted, false);
+	assert.equal(blockedTimeout.status, "paused");
+	assert.equal(blockedTimeout.reason, "verify-failed");
+	assert.equal(blockedTimeout.last_verification.timed_out, true);
+
+	// Resume and pass verification -> completes as done
+	await h.simulateHumanPrompt("Fixed timeout, please resume");
+	await h.callTool("persistent_resume");
+	verifyBehavior = "pass";
+	const accepted = await h.callTool("persistent_finish", { summary: "All parser tests green" });
+	assert.equal(accepted.accepted, true);
+	assert.equal(accepted.status, "done");
+	assert.equal(accepted.reason, "finished (verified): All parser tests green");
+	assert.equal(accepted.last_verification.passed, true);
+
+	// /persistent verify off disables the gate cleanly
+	await cmd.handler("verify off", h.mainCtx);
+	assert.equal((await h.callTool("persistent_status")).verify_command, undefined);
 });
