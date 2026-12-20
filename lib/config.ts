@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { PersistentConfig } from "./types.ts";
+import { DEFAULT_VERIFY_TIMEOUT_SECONDS } from "./verify.ts";
 
 export const PLUGIN_NAME = "omp-persistent-mode";
 
@@ -57,6 +58,14 @@ function parseOptionalPositiveInt(value: unknown): number | undefined {
 	return undefined;
 }
 
+function parseOptionalPositiveNumber(value: unknown): number | undefined {
+	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
+	if (typeof num === "number" && Number.isFinite(num) && num > 0 && Number.isFinite(num * 60_000)) {
+		return num;
+	}
+	return undefined;
+}
+
 function parsePositiveNumber(value: unknown, fallback: number): number {
 	const num = typeof value === "string" && value.trim() !== "" ? Number(value) : value;
 	if (typeof num === "number" && Number.isFinite(num) && num > 0 && Number.isFinite(num * 60_000)) {
@@ -66,10 +75,53 @@ function parsePositiveNumber(value: unknown, fallback: number): number {
 }
 
 /**
+ * Numeric limits a project override may only lower. A project override is
+ * repository content and may be untrusted, so it can never raise these above
+ * the user or built-in value, and it cannot set any other setting (such as
+ * `teamModel`).
+ */
+const PROJECT_LOWER_ONLY_LIMITS: Readonly<
+	Record<string, { parse: (value: unknown) => number | undefined; fallback: number }>
+> = Object.freeze({
+	defaultMaxRounds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.defaultMaxRounds },
+	defaultMaxMinutes: { parse: parseOptionalPositiveNumber, fallback: DEFAULT_CONFIG.defaultMaxMinutes },
+	maxConsecutiveErrors: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxConsecutiveErrors },
+	maxParallelAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxParallelAgents },
+	verifyTimeoutSeconds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_VERIFY_TIMEOUT_SECONDS },
+});
+
+function applyProjectOverrides(
+	merged: Record<string, unknown>,
+	projectSettings: Record<string, unknown>,
+	onDiagnostic?: (message: string) => void,
+): void {
+	for (const [key, value] of Object.entries(projectSettings)) {
+		const label = JSON.stringify(key).slice(0, 64);
+		if (!Object.hasOwn(PROJECT_LOWER_ONLY_LIMITS, key)) {
+			onDiagnostic?.(`Ignored project override ${label}: project settings can only lower numeric limits`);
+			continue;
+		}
+		const limit = PROJECT_LOWER_ONLY_LIMITS[key];
+		const requested = limit.parse(value);
+		if (requested === undefined) {
+			onDiagnostic?.(`Ignored project override ${label}: invalid value`);
+			continue;
+		}
+		const current = limit.parse(merged[key]) ?? limit.fallback;
+		if (requested > current) {
+			onDiagnostic?.(`Ignored project override ${label}: ${requested} would raise the limit above ${current}`);
+			continue;
+		}
+		merged[key] = requested;
+	}
+}
+
+/**
  * Load plugin configuration from:
  * 1. Built-in defaults
  * 2. User plugin lockfile (~/.omp/plugins/omp-plugins.lock.json)
- * 3. Project overrides (<cwd>/.omp/plugin-overrides.json, fallback .pi/plugin-overrides.json)
+ * 3. Project overrides (<cwd>/.omp/plugin-overrides.json, fallback .pi/plugin-overrides.json),
+ *    which may only lower numeric limits (see PROJECT_LOWER_ONLY_LIMITS)
  * 4. Environment variables (OMP_PERSISTENT_MAX_ROUNDS, OMP_PERSISTENT_MAX_MINUTES,
  *    OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS, OMP_PERSISTENT_MAX_PARALLEL_AGENTS)
  */
@@ -78,6 +130,7 @@ export function loadPersistentConfig(options?: {
 	home?: string;
 	env?: NodeJS.ProcessEnv;
 	pluginName?: string;
+	onDiagnostic?: (message: string) => void;
 }): PersistentConfig {
 	const cwd = options?.cwd ?? process.cwd();
 	const home = options?.home ?? os.homedir();
@@ -96,10 +149,8 @@ export function loadPersistentConfig(options?: {
 		}
 	}
 
-	const merged: Record<string, unknown> = {
-		...userSettings,
-		...projectSettings,
-	};
+	const merged: Record<string, unknown> = { ...userSettings };
+	applyProjectOverrides(merged, projectSettings, options?.onDiagnostic);
 
 	if (env.OMP_PERSISTENT_MAX_ROUNDS !== undefined) merged.defaultMaxRounds = env.OMP_PERSISTENT_MAX_ROUNDS;
 	if (env.OMP_PERSISTENT_MAX_MINUTES !== undefined) merged.defaultMaxMinutes = env.OMP_PERSISTENT_MAX_MINUTES;

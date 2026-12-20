@@ -199,6 +199,8 @@ If you send a message while a run is active, `persistent_wait` wakes immediately
 
 Settings are resolved in ascending priority order: **defaults → user plugin config → project overrides → environment variables**.
 
+Project overrides live in the repository you are working in, so they are treated as untrusted: they can only **lower** the numeric limits (`defaultMaxRounds`, `defaultMaxMinutes`, `maxConsecutiveErrors`, `maxParallelAgents`, `verifyTimeoutSeconds`) and cannot set anything else (for example `teamModel`). Ignored entries are reported as a warning. Environment variables still take precedence over everything.
+
 ### Via OMP CLI
 
 ```sh
@@ -218,8 +220,7 @@ omp plugin config set omp-persistent-mode teamModel inherit
       "defaultMaxRounds": 25,
       "defaultMaxMinutes": 60,
       "maxConsecutiveErrors": 3,
-      "maxParallelAgents": 4,
-      "teamModel": "inherit"
+      "maxParallelAgents": 4
     }
   }
 }

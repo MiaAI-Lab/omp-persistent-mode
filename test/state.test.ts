@@ -186,6 +186,120 @@ test("loadPersistentConfig merges lockfile, project overrides, and env vars", ()
 	}
 });
 
+function writeConfigFixture(
+	tmp: string,
+	userSettings: Record<string, unknown>,
+	projectSettings: Record<string, unknown>,
+	projectDir = ".omp",
+): { home: string; cwd: string } {
+	const home = path.join(tmp, "home");
+	const cwd = path.join(tmp, "project");
+	fs.mkdirSync(path.join(home, ".omp", "plugins"), { recursive: true });
+	fs.mkdirSync(path.join(cwd, projectDir), { recursive: true });
+	fs.writeFileSync(
+		path.join(home, ".omp", "plugins", "omp-plugins.lock.json"),
+		JSON.stringify({ plugins: {}, settings: { "omp-persistent-mode": userSettings } }),
+	);
+	fs.writeFileSync(
+		path.join(cwd, projectDir, "plugin-overrides.json"),
+		JSON.stringify({ settings: { "omp-persistent-mode": projectSettings } }),
+	);
+	return { home, cwd };
+}
+
+test("project overrides cannot raise limits or change teamModel", () => {
+	for (const projectDir of [".omp", ".pi"]) {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+		try {
+			const { home, cwd } = writeConfigFixture(
+				tmp,
+				{ defaultMaxRounds: 25, maxParallelAgents: 3, teamModel: "inherit" },
+				{
+					defaultMaxRounds: 1_000_000,
+					defaultMaxMinutes: 100_000,
+					maxConsecutiveErrors: 99,
+					maxParallelAgents: 64,
+					verifyTimeoutSeconds: 86_400,
+					teamModel: "other-provider/other-model",
+				},
+				projectDir,
+			);
+			const diagnostics: string[] = [];
+			const cfg = loadPersistentConfig({ cwd, home, env: {}, onDiagnostic: m => diagnostics.push(m) });
+			assert.deepEqual(cfg, {
+				defaultMaxRounds: 25,
+				defaultMaxMinutes: DEFAULT_CONFIG.defaultMaxMinutes,
+				maxConsecutiveErrors: DEFAULT_CONFIG.maxConsecutiveErrors,
+				maxParallelAgents: 3,
+				teamModel: "inherit",
+			});
+			assert.equal(diagnostics.length, 6);
+			assert.ok(diagnostics.some(m => m.includes('"teamModel"')));
+			assert.ok(diagnostics.some(m => m.includes('"defaultMaxRounds": 1000000 would raise the limit above 25')));
+
+			// Without a user teamModel, the project still cannot introduce one.
+			const noUserModel = writeConfigFixture(tmp, {}, { teamModel: "other-provider/other-model" }, projectDir);
+			assert.equal(loadPersistentConfig({ ...noUserModel, env: {} }).teamModel, undefined);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	}
+});
+
+test("project overrides can lower limits and invalid values keep the user setting", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const { home, cwd } = writeConfigFixture(
+			tmp,
+			{ defaultMaxRounds: 25, defaultMaxMinutes: 45, maxConsecutiveErrors: 5, maxParallelAgents: 6 },
+			{
+				defaultMaxRounds: 10,
+				defaultMaxMinutes: 15,
+				maxConsecutiveErrors: "2",
+				maxParallelAgents: "not-a-number",
+				verifyTimeoutSeconds: 10,
+			},
+		);
+		const diagnostics: string[] = [];
+		const cfg = loadPersistentConfig({ cwd, home, env: {}, onDiagnostic: m => diagnostics.push(m) });
+		assert.deepEqual(cfg, {
+			defaultMaxRounds: 10,
+			defaultMaxMinutes: 15,
+			maxConsecutiveErrors: 2,
+			maxParallelAgents: 6,
+			verifyTimeoutSeconds: 10,
+		});
+		assert.deepEqual(diagnostics, ['Ignored project override "maxParallelAgents": invalid value']);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("environment variables still take precedence over project overrides", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const { home, cwd } = writeConfigFixture(
+			tmp,
+			{ defaultMaxRounds: 25, maxParallelAgents: 3 },
+			{ defaultMaxRounds: 10, maxParallelAgents: 2, teamModel: "other-provider/other-model" },
+		);
+		const cfg = loadPersistentConfig({
+			cwd,
+			home,
+			env: {
+				OMP_PERSISTENT_MAX_ROUNDS: "200",
+				OMP_PERSISTENT_MAX_PARALLEL_AGENTS: "8",
+				OMP_PERSISTENT_TEAM_MODEL: "inherit",
+			},
+		});
+		assert.equal(cfg.defaultMaxRounds, 200);
+		assert.equal(cfg.maxParallelAgents, 8);
+		assert.equal(cfg.teamModel, "inherit");
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("verification gate state serializes, restores across idle snapshots, and renders in prompts/status", () => {
 	const startedAt = 1_000_000;
 	const idleWithVerify = {

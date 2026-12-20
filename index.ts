@@ -283,9 +283,18 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 		let seenHumanTurn = false;
 		let lastProcessedAbortTimestamp: number | undefined;
 
-		function refreshConfig(cwd?: string): void {
+		const reportedConfigDiagnostics = new Set<string>();
+
+		function refreshConfig(ctx: ExtensionContextLike): void {
 			if (!overrides?.config) {
-				config = loadPersistentConfig({ cwd });
+				config = loadPersistentConfig({
+					cwd: ctx.cwd,
+					onDiagnostic: message => {
+						if (reportedConfigDiagnostics.has(message)) return;
+						reportedConfigDiagnostics.add(message);
+						ctx.ui?.notify?.(`persistent-mode: ${message}`, "warning");
+					},
+				});
 			}
 		}
 
@@ -408,7 +417,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			}
 			assertNoConflictingSessionModes(ctx, "starting");
 
-			refreshConfig(ctx.cwd);
+			refreshConfig(ctx);
 
 			const objective = typeof params.objective === "string" ? params.objective : "";
 			const rounds = params.max_rounds ?? config.defaultMaxRounds;
@@ -718,7 +727,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 					return textResult(json, JSON.parse(json));
 				}
 
-				refreshConfig(ctx.cwd);
+				refreshConfig(ctx);
 				const timeoutSeconds = config.verifyTimeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
 				const verifyCwd = state.verifyCwd || ctx.cwd;
 				const runner = resolveVerifyRunner(ctx);
@@ -859,7 +868,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 						ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
 						return;
 					}
-					refreshConfig(ctx.cwd);
+					refreshConfig(ctx);
 					const timeoutSeconds = config.verifyTimeoutSeconds ?? DEFAULT_VERIFY_TIMEOUT_SECONDS;
 					state.verifyCommand = restArgs;
 					state.verifyCwd = state.status === "paused" ? state.verifyCwd || ctx.cwd : ctx.cwd;
@@ -971,7 +980,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 		// =========================================================================
 
 		pi.on("session_start", async (_event: unknown, ctx: ExtensionContextLike) => {
-			refreshConfig(ctx.cwd);
+			refreshConfig(ctx);
 			if (ctx.agent?.kind === "sub") {
 				const active = pi.getActiveTools?.() ?? [];
 				const filtered = active.filter(name => !PERSISTENT_TOOL_NAMES.has(name));
@@ -985,7 +994,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 
 		pi.on("session_switch", async (event: { reason?: string }, ctx: ExtensionContextLike) => {
 			if (ctx.agent?.kind === "sub") return;
-			refreshConfig(ctx.cwd);
+			refreshConfig(ctx);
 			if (event?.reason === "new") {
 				state.activity?.controller.abort();
 				state = createIdleState(config);
