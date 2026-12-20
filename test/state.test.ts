@@ -181,6 +181,19 @@ test("loadPersistentConfig merges lockfile, project overrides, and env vars", ()
 			env: { OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS: "45" },
 		});
 		assert.equal(cfgWithVerify.verifyTimeoutSeconds, 45);
+
+		const cfgWithTeamLimit = loadPersistentConfig({
+			cwd,
+			home,
+			env: { OMP_PERSISTENT_MAX_TEAM_AGENTS: "6" },
+		});
+		assert.equal(cfgWithTeamLimit.maxTeamAgents, 6);
+		const cfgWithBadTeamLimit = loadPersistentConfig({
+			cwd,
+			home,
+			env: { OMP_PERSISTENT_MAX_TEAM_AGENTS: "0" },
+		});
+		assert.equal(cfgWithBadTeamLimit.maxTeamAgents, undefined);
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}

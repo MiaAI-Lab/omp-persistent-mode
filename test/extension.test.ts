@@ -573,3 +573,114 @@ test("operator-only /persistent verify gate blocks premature finish, surfaces fa
 	await cmd.handler("verify off", h.mainCtx);
 	assert.equal((await h.callTool("persistent_status")).verify_command, undefined);
 });
+
+test("persistent_start clamps model-supplied budgets to the configured limits", async () => {
+	const h = createMockOmpHarness({
+		config: {
+			defaultMaxRounds: 5,
+			defaultMaxMinutes: 30,
+			maxConsecutiveErrors: 3,
+			maxParallelAgents: 2,
+			maxTeamAgents: 3,
+		},
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Work forever");
+
+	const started = await h.callTool("persistent_start", {
+		objective: "Huge budget",
+		max_rounds: 1e9,
+		max_minutes: 1e9,
+		max_agents: 1e9,
+	});
+	assert.equal(started.status, "active");
+	assert.equal(started.max_rounds, 5);
+	assert.equal(started.max_minutes, 30);
+	assert.equal(started.max_agents, 3);
+	assert.deepEqual(started.budget_clamped, {
+		max_rounds: { requested: 1e9, applied: 5 },
+		max_minutes: { requested: 1e9, applied: 30 },
+		max_agents: { requested: 1e9, applied: 3 },
+	});
+	assert.match(started.note, /configured limits/);
+
+	const status = await h.callTool("persistent_status");
+	assert.equal(status.max_rounds, 5);
+	assert.equal(status.max_minutes, 30);
+	assert.equal(status.max_agents, 3);
+});
+
+test("persistent_start falls back to the built-in team agent limit when maxTeamAgents is unset", async () => {
+	const h = createMockOmpHarness({
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Use a big team");
+
+	const started = await h.callTool("persistent_start", { objective: "Team", max_agents: 1e9 });
+	assert.equal(started.max_agents, 16);
+	assert.deepEqual(started.budget_clamped, { max_agents: { requested: 1e9, applied: 16 } });
+});
+
+test("persistent_start still rejects invalid budgets and keeps in-limit budgets unchanged", async () => {
+	const h = createMockOmpHarness({
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Start persistent mode");
+
+	for (const bad of [
+		{ max_rounds: 0 },
+		{ max_rounds: -1 },
+		{ max_rounds: 1.5 },
+		{ max_rounds: Number.NaN },
+		{ max_rounds: 1e20 },
+		{ max_minutes: 0 },
+		{ max_minutes: -5 },
+		{ max_minutes: Number.POSITIVE_INFINITY },
+		{ max_agents: -1 },
+		{ max_agents: 2.5 },
+	]) {
+		await assert.rejects(
+			() => h.callTool("persistent_start", { objective: "Bad budget", ...bad }),
+			/Invalid persistent budget/,
+			JSON.stringify(bad),
+		);
+	}
+
+	const defaults = await h.callTool("persistent_start", { objective: "Defaults" });
+	assert.equal(defaults.max_rounds, 5);
+	assert.equal(defaults.max_minutes, 30);
+	assert.equal(defaults.max_agents, undefined);
+	assert.equal(defaults.budget_clamped, undefined);
+	assert.equal(defaults.note, undefined);
+	await h.callTool("persistent_stop", { reason: "next" });
+
+	const withinLimits = await h.callTool("persistent_start", {
+		objective: "Within limits",
+		max_rounds: 3,
+		max_minutes: 10,
+		max_agents: 2,
+	});
+	assert.equal(withinLimits.max_rounds, 3);
+	assert.equal(withinLimits.max_minutes, 10);
+	assert.equal(withinLimits.max_agents, 2);
+	assert.equal(withinLimits.budget_clamped, undefined);
+});
+
+test("/persistent start honours explicit operator budgets above the model limits", async () => {
+	const h = createMockOmpHarness({
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+
+	const cmd = h.commands.get("persistent");
+	await cmd.handler("start --rounds 100 --minutes 500 --agents 40 Long migration", h.mainCtx);
+	const status = await h.callTool("persistent_status");
+	assert.equal(status.status, "active");
+	assert.equal(status.max_rounds, 100);
+	assert.equal(status.max_minutes, 500);
+	assert.equal(status.max_agents, 40);
+	assert.ok(h.notifications.some(n => n.message.includes("100 rounds, 500m, 40 agents")));
+});

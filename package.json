@@ -37,13 +37,13 @@
         "default": 50,
         "min": 1,
         "step": 1,
-        "description": "Round cap for persistent_start calls that omit max_rounds."
+        "description": "Round cap for persistent_start calls that omit max_rounds; also the upper limit for a model-supplied max_rounds."
       },
       "defaultMaxMinutes": {
         "type": "number",
         "default": 120,
         "min": 0.001,
-        "description": "Wall-clock cap in minutes for persistent_start calls that omit max_minutes."
+        "description": "Wall-clock cap in minutes for persistent_start calls that omit max_minutes; also the upper limit for a model-supplied max_minutes."
       },
       "maxConsecutiveErrors": {
         "type": "number",
@@ -58,6 +58,13 @@
         "min": 1,
         "step": 1,
         "description": "Maximum simultaneous read-only specialists per batch."
+      },
+      "maxTeamAgents": {
+        "type": "number",
+        "default": 16,
+        "min": 1,
+        "step": 1,
+        "description": "Upper limit for a model-supplied max_agents (total persistent_team worker attempts per run)."
       },
       "teamModel": {
         "type": "string",

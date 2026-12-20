@@ -11,7 +11,7 @@
  */
 
 import { rest, withActivity } from "./lib/activity.ts";
-import { loadPersistentConfig } from "./lib/config.ts";
+import { DEFAULT_MAX_TEAM_AGENTS, loadPersistentConfig } from "./lib/config.ts";
 import { assertOmpTeamRuntime, createOmpWorkerRunner, type OmpTeamHost } from "./lib/omp-team-runner.ts";
 import {
 	createIdleState,
@@ -407,7 +407,8 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			},
 			ctx: ExtensionContextLike,
 			enforceHumanTurn: boolean,
-		): string {
+			clampToLimits: boolean,
+		): { json: string; clamped?: Record<string, { requested: number; applied: number }> } {
 			requireLead(ctx);
 			if (state.status === "active" || state.activity) {
 				throw new Error("A persistent run is already active");
@@ -420,9 +421,9 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			refreshConfig(ctx);
 
 			const objective = typeof params.objective === "string" ? params.objective : "";
-			const rounds = params.max_rounds ?? config.defaultMaxRounds;
-			const minutes = params.max_minutes ?? config.defaultMaxMinutes;
-			const agents = params.max_agents ?? 0;
+			let rounds = params.max_rounds ?? config.defaultMaxRounds;
+			let minutes = params.max_minutes ?? config.defaultMaxMinutes;
+			let agents = params.max_agents ?? 0;
 
 			if (!objective.trim()) {
 				throw new Error("An objective is required");
@@ -436,6 +437,25 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 				agents < 0
 			) {
 				throw new Error("Invalid persistent budget");
+			}
+
+			// Model-supplied budgets may not exceed the operator's configured limits.
+			// Explicit `/persistent start` flags come from the operator and are not clamped.
+			const clamped: Record<string, { requested: number; applied: number }> = {};
+			if (clampToLimits) {
+				const maxTeamAgents = config.maxTeamAgents ?? DEFAULT_MAX_TEAM_AGENTS;
+				if (rounds > config.defaultMaxRounds) {
+					clamped.max_rounds = { requested: rounds, applied: config.defaultMaxRounds };
+					rounds = config.defaultMaxRounds;
+				}
+				if (minutes > config.defaultMaxMinutes) {
+					clamped.max_minutes = { requested: minutes, applied: config.defaultMaxMinutes };
+					minutes = config.defaultMaxMinutes;
+				}
+				if (agents > maxTeamAgents) {
+					clamped.max_agents = { requested: agents, applied: maxTeamAgents };
+					agents = maxTeamAgents;
+				}
 			}
 
 			if (agents > 0) {
@@ -462,7 +482,8 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 
 			persistState();
 			syncStatusUI(ctx);
-			return renderStatus(state);
+			const json = renderStatus(state);
+			return Object.keys(clamped).length > 0 ? { json, clamped } : { json };
 		}
 
 		function textResult(text: string, details?: unknown) {
@@ -490,16 +511,16 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 				max_rounds: z
 					.number()
 					.optional()
-					.describe("Round cap. Defaults to the configured setting; use a small number for exploratory work."),
+					.describe("Round cap. Defaults to and is capped at the configured setting; use a small number for exploratory work."),
 				max_minutes: z
 					.number()
 					.optional()
-					.describe("Wall-clock cap in minutes. Defaults to the configured setting."),
+					.describe("Wall-clock cap in minutes. Defaults to and is capped at the configured setting."),
 				max_agents: z
 					.number()
 					.optional()
 					.describe(
-						"Total persistent_team worker attempts for this run. Omit or set 0 for solo work. Reserve an attempt for independent review if requested.",
+						"Total persistent_team worker attempts for this run (capped by configuration). Omit or set 0 for solo work. Reserve an attempt for independent review if requested.",
 					),
 			}),
 			async execute(
@@ -509,8 +530,16 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 				_onUpdate: unknown,
 				ctx: ExtensionContextLike,
 			) {
-				const json = startRun(params, ctx, true);
-				return textResult(json, JSON.parse(json));
+				const { json, clamped } = startRun(params, ctx, true, true);
+				if (!clamped) {
+					return textResult(json, JSON.parse(json));
+				}
+				const result = {
+					...JSON.parse(json),
+					budget_clamped: clamped,
+					note: "Requested budgets exceed the configured limits and were reduced. Tell the user; a larger budget requires /persistent start or higher plugin settings.",
+				};
+				return textResult(JSON.stringify(result), result);
 			},
 		});
 
@@ -900,6 +929,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 								max_agents: parsed.maxAgents,
 							},
 							ctx,
+							false,
 							false,
 						);
 					} catch (error) {
