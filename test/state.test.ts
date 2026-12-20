@@ -331,6 +331,22 @@ test("project overrides cannot raise limits with numeric strings", () => {
 	}
 });
 
+test("project overrides can lower but not raise maxTeamAgents", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const raised = writeConfigFixture(tmp, {}, { maxTeamAgents: 100 });
+		const diagnostics: string[] = [];
+		const raisedCfg = loadPersistentConfig({ ...raised, env: {}, onDiagnostic: m => diagnostics.push(m) });
+		assert.equal(raisedCfg.maxTeamAgents, undefined);
+		assert.deepEqual(diagnostics, ['Ignored project override "maxTeamAgents": 100 would raise the limit above 16']);
+
+		const lowered = writeConfigFixture(tmp, {}, { maxTeamAgents: 2 });
+		assert.equal(loadPersistentConfig({ ...lowered, env: {} }).maxTeamAgents, 2);
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("environment variables still take precedence over project overrides", () => {
 	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
 	try {

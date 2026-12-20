@@ -90,6 +90,7 @@ const PROJECT_LOWER_ONLY_LIMITS: Readonly<
 	defaultMaxMinutes: { parse: parseOptionalPositiveNumber, fallback: DEFAULT_CONFIG.defaultMaxMinutes },
 	maxConsecutiveErrors: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxConsecutiveErrors },
 	maxParallelAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxParallelAgents },
+	maxTeamAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_MAX_TEAM_AGENTS },
 	verifyTimeoutSeconds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_VERIFY_TIMEOUT_SECONDS },
 });
 

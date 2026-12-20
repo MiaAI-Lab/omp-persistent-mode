@@ -201,7 +201,7 @@ If you send a message while a run is active, `persistent_wait` wakes immediately
 
 Settings are resolved in ascending priority order: **defaults → user plugin config → project overrides → environment variables**.
 
-Project overrides live in the repository you are working in, so they are treated as untrusted: they can only **lower** the numeric limits (`defaultMaxRounds`, `defaultMaxMinutes`, `maxConsecutiveErrors`, `maxParallelAgents`, `verifyTimeoutSeconds`) and cannot set anything else (for example `teamModel`). Ignored entries are reported as a warning. Environment variables still take precedence over everything.
+Project overrides live in the repository you are working in, so they are treated as untrusted: they can only **lower** the numeric limits (`defaultMaxRounds`, `defaultMaxMinutes`, `maxConsecutiveErrors`, `maxParallelAgents`, `maxTeamAgents`, `verifyTimeoutSeconds`) and cannot set anything else (for example `teamModel`). Ignored entries are reported as a warning. Environment variables still take precedence over everything.
 
 ### Via OMP CLI
 
@@ -237,7 +237,7 @@ omp plugin config set omp-persistent-mode teamModel inherit
 | `defaultMaxMinutes` | `120` | `OMP_PERSISTENT_MAX_MINUTES` | Wall-clock cap in minutes when `persistent_start` omits `max_minutes`; also the upper limit for a model-supplied `max_minutes`. |
 | `maxConsecutiveErrors` | `3` | `OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS` | Consecutive errored rounds before auto-pausing. |
 | `maxParallelAgents` | `4` | `OMP_PERSISTENT_MAX_PARALLEL_AGENTS` | Maximum simultaneous specialists per `persistent_team` batch. |
-| `maxTeamAgents` | `16` | `OMP_PERSISTENT_MAX_TEAM_AGENTS` | Upper limit for a model-supplied `max_agents` (total `persistent_team` worker attempts per run). |
+| `maxTeamAgents` | `16` | `OMP_PERSISTENT_MAX_TEAM_AGENTS` | Upper limit for a model-supplied `max_agents` (total `persistent_team` worker attempts per run). Must be a positive integer; invalid values such as `0` are ignored and the limit stays at `16`. |
 | `teamModel` | *(unset)* | `OMP_PERSISTENT_TEAM_MODEL` | Optional model override for `persistent_team` specialists: omit to use OMP's default subagent model, `"inherit"` to match the lead model, or a `provider/model` selector. |
 | `verifyTimeoutSeconds` | `30` | `OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS` | Timeout in seconds for an operator-configured `/persistent verify` command (also clamped to remaining run budget). |
 
@@ -250,7 +250,7 @@ omp plugin config set omp-persistent-mode teamModel inherit
 - **One run per session:** Starting a new run requires stopping or finishing the current active run first.
 - **Completion verification:** By default, completion is model-reported — review the evidence in `persistent_finish`. For an independent gate, configure `/persistent verify <command>` (operator slash command only; never writable by model tools or project override files).
 - **Mode isolation:** Persistent mode refuses to start or resume while native OMP `/goal` or `/loop` is active/paused, and pauses (`mode-conflict`) if one becomes active mid-run.
-- **Model budgets are capped:** `max_rounds`, `max_minutes`, and `max_agents` passed by the model to `persistent_start` cannot exceed `defaultMaxRounds`, `defaultMaxMinutes`, and `maxTeamAgents`. Larger budgets require `/persistent start` flags or higher settings.
+- **Model budgets are capped:** `max_rounds`, `max_minutes`, and `max_agents` passed by the model to `persistent_start` cannot exceed `defaultMaxRounds`, `defaultMaxMinutes`, and `maxTeamAgents`. Note that `defaultMaxRounds` and `defaultMaxMinutes` are therefore both the default and the upper limit for model requests; earlier versions let the model ask for more. Larger budgets require `/persistent start` flags or higher settings.
 - **Not a billing cap:** Round and wall-clock budgets do not cap token usage or provider spend. Use small `max_rounds` / `max_minutes` values for exploratory tasks.
 
 ---

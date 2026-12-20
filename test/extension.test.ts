@@ -611,6 +611,33 @@ test("persistent_start clamps model-supplied budgets to the configured limits", 
 	assert.equal(status.max_agents, 3);
 });
 
+test("persistent_start does not report clamping for budgets equal to the limits", async () => {
+	const h = createMockOmpHarness({
+		config: {
+			defaultMaxRounds: 5,
+			defaultMaxMinutes: 30,
+			maxConsecutiveErrors: 3,
+			maxParallelAgents: 2,
+			maxTeamAgents: 3,
+		},
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	await h.emit("session_start", { type: "session_start" });
+	await h.simulateHumanPrompt("Use the full budget");
+
+	const started = await h.callTool("persistent_start", {
+		objective: "At the limit",
+		max_rounds: 5,
+		max_minutes: 30,
+		max_agents: 3,
+	});
+	assert.equal(started.max_rounds, 5);
+	assert.equal(started.max_minutes, 30);
+	assert.equal(started.max_agents, 3);
+	assert.equal(started.budget_clamped, undefined);
+	assert.equal(started.note, undefined);
+});
+
 test("persistent_start falls back to the built-in team agent limit when maxTeamAgents is unset", async () => {
 	const h = createMockOmpHarness({
 		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
