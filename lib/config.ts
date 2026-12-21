@@ -13,6 +13,9 @@ export const DEFAULT_CONFIG: Readonly<PersistentConfig> = Object.freeze({
 	maxParallelAgents: 4,
 });
 
+/** Upper limit on total persistent_team worker attempts a model-started run may request (`max_agents`). */
+export const DEFAULT_MAX_TEAM_AGENTS = 16;
+
 function readJsonFile(filePath: string): Record<string, unknown> | undefined {
 	try {
 		const raw = fs.readFileSync(filePath, "utf8");
@@ -87,6 +90,7 @@ const PROJECT_LOWER_ONLY_LIMITS: Readonly<
 	defaultMaxMinutes: { parse: parseOptionalPositiveNumber, fallback: DEFAULT_CONFIG.defaultMaxMinutes },
 	maxConsecutiveErrors: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxConsecutiveErrors },
 	maxParallelAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_CONFIG.maxParallelAgents },
+	maxTeamAgents: { parse: parseOptionalPositiveInt, fallback: DEFAULT_MAX_TEAM_AGENTS },
 	verifyTimeoutSeconds: { parse: parseOptionalPositiveInt, fallback: DEFAULT_VERIFY_TIMEOUT_SECONDS },
 });
 
@@ -123,7 +127,8 @@ function applyProjectOverrides(
  * 3. Project overrides (<cwd>/.omp/plugin-overrides.json, fallback .pi/plugin-overrides.json),
  *    which may only lower numeric limits (see PROJECT_LOWER_ONLY_LIMITS)
  * 4. Environment variables (OMP_PERSISTENT_MAX_ROUNDS, OMP_PERSISTENT_MAX_MINUTES,
- *    OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS, OMP_PERSISTENT_MAX_PARALLEL_AGENTS)
+ *    OMP_PERSISTENT_MAX_CONSECUTIVE_ERRORS, OMP_PERSISTENT_MAX_PARALLEL_AGENTS,
+ *    OMP_PERSISTENT_MAX_TEAM_AGENTS)
  */
 export function loadPersistentConfig(options?: {
 	cwd?: string;
@@ -160,6 +165,9 @@ export function loadPersistentConfig(options?: {
 	if (env.OMP_PERSISTENT_MAX_PARALLEL_AGENTS !== undefined) {
 		merged.maxParallelAgents = env.OMP_PERSISTENT_MAX_PARALLEL_AGENTS;
 	}
+	if (env.OMP_PERSISTENT_MAX_TEAM_AGENTS !== undefined) {
+		merged.maxTeamAgents = env.OMP_PERSISTENT_MAX_TEAM_AGENTS;
+	}
 	if (env.OMP_PERSISTENT_TEAM_MODEL !== undefined) {
 		merged.teamModel = env.OMP_PERSISTENT_TEAM_MODEL;
 	}
@@ -169,12 +177,14 @@ export function loadPersistentConfig(options?: {
 
 	const teamModel = typeof merged.teamModel === "string" && merged.teamModel.trim() ? merged.teamModel.trim() : undefined;
 	const verifyTimeoutSeconds = parseOptionalPositiveInt(merged.verifyTimeoutSeconds);
+	const maxTeamAgents = parseOptionalPositiveInt(merged.maxTeamAgents);
 
 	return {
 		defaultMaxRounds: parsePositiveInt(merged.defaultMaxRounds, DEFAULT_CONFIG.defaultMaxRounds),
 		defaultMaxMinutes: parsePositiveNumber(merged.defaultMaxMinutes, DEFAULT_CONFIG.defaultMaxMinutes),
 		maxConsecutiveErrors: parsePositiveInt(merged.maxConsecutiveErrors, DEFAULT_CONFIG.maxConsecutiveErrors),
 		maxParallelAgents: parsePositiveInt(merged.maxParallelAgents, DEFAULT_CONFIG.maxParallelAgents),
+		...(maxTeamAgents !== undefined ? { maxTeamAgents } : {}),
 		...(teamModel ? { teamModel } : {}),
 		...(verifyTimeoutSeconds !== undefined ? { verifyTimeoutSeconds } : {}),
 	};

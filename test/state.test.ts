@@ -181,6 +181,19 @@ test("loadPersistentConfig merges lockfile, project overrides, and env vars", ()
 			env: { OMP_PERSISTENT_VERIFY_TIMEOUT_SECONDS: "45" },
 		});
 		assert.equal(cfgWithVerify.verifyTimeoutSeconds, 45);
+
+		const cfgWithTeamLimit = loadPersistentConfig({
+			cwd,
+			home,
+			env: { OMP_PERSISTENT_MAX_TEAM_AGENTS: "6" },
+		});
+		assert.equal(cfgWithTeamLimit.maxTeamAgents, 6);
+		const cfgWithBadTeamLimit = loadPersistentConfig({
+			cwd,
+			home,
+			env: { OMP_PERSISTENT_MAX_TEAM_AGENTS: "0" },
+		});
+		assert.equal(cfgWithBadTeamLimit.maxTeamAgents, undefined);
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}
@@ -313,6 +326,22 @@ test("project overrides cannot raise limits with numeric strings", () => {
 		assert.equal(cfg.maxParallelAgents, 3);
 		assert.equal(cfg.defaultMaxMinutes, DEFAULT_CONFIG.defaultMaxMinutes);
 		assert.ok(diagnostics.some(m => m.includes('"defaultMaxRounds": 1000000 would raise the limit above 25')));
+	} finally {
+		fs.rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
+test("project overrides can lower but not raise maxTeamAgents", () => {
+	const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "omp-pm-cfg-"));
+	try {
+		const raised = writeConfigFixture(tmp, {}, { maxTeamAgents: 100 });
+		const diagnostics: string[] = [];
+		const raisedCfg = loadPersistentConfig({ ...raised, env: {}, onDiagnostic: m => diagnostics.push(m) });
+		assert.equal(raisedCfg.maxTeamAgents, undefined);
+		assert.deepEqual(diagnostics, ['Ignored project override "maxTeamAgents": 100 would raise the limit above 16']);
+
+		const lowered = writeConfigFixture(tmp, {}, { maxTeamAgents: 2 });
+		assert.equal(loadPersistentConfig({ ...lowered, env: {} }).maxTeamAgents, 2);
 	} finally {
 		fs.rmSync(tmp, { recursive: true, force: true });
 	}

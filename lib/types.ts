@@ -10,6 +10,7 @@ export interface PersistentConfig {
 	defaultMaxMinutes: number;
 	maxConsecutiveErrors: number;
 	maxParallelAgents: number;
+	maxTeamAgents?: number;
 	teamModel?: string;
 	verifyTimeoutSeconds?: number;
 }
