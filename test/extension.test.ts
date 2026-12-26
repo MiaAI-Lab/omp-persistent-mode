@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { createPersistentModeExtension, parseStartCommandArgs, PERSISTENT_STATE_ENTRY_TYPE } from "../index.ts";
 import type { PersistentConfig, VerifyRunner, WorkerRunner } from "../lib/types.ts";
@@ -9,7 +12,9 @@ function createMockOmpHarness(options?: {
 	workerRunner?: WorkerRunner;
 	verifyRunner?: VerifyRunner;
 	waitPollIntervalMs?: number;
+	statusDir?: string | false;
 }) {
+	const statusDir = options?.statusDir ?? mkdtempSync(join(tmpdir(), "omp-persistent-test-"));
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
@@ -34,6 +39,7 @@ function createMockOmpHarness(options?: {
 	let pendingMessages = false;
 	let idle = true;
 	let abortCalls = 0;
+	let sessionId = "sess-1";
 	let sessionModesState = {
 		goal: { status: "inactive" as "inactive" | "active" | "paused" },
 		loop: { status: "inactive" as "inactive" | "active" | "paused" },
@@ -51,7 +57,7 @@ function createMockOmpHarness(options?: {
 			number: () => schemaNode(),
 			array: () => schemaNode(),
 		},
-		setLabel: () => {},
+		setLabel: () => { },
 		on(event: string, handler: (...args: any[]) => any) {
 			const list = handlers.get(event) ?? [];
 			list.push(handler);
@@ -94,7 +100,7 @@ function createMockOmpHarness(options?: {
 			setStatus: (_key: string, text: string | undefined) => statusHistory.push(text),
 		},
 		sessionManager: {
-			getSessionId: () => "sess-1",
+			getSessionId: () => sessionId,
 			getBranch: () => branch,
 		},
 	};
@@ -109,6 +115,7 @@ function createMockOmpHarness(options?: {
 		createWorkerRunner: options?.workerRunner ? () => options.workerRunner! : undefined,
 		createVerifyRunner: options?.verifyRunner ? () => options.verifyRunner! : undefined,
 		waitPollIntervalMs: options?.waitPollIntervalMs ?? 20,
+		statusDir,
 	});
 	ext(pi as any);
 
@@ -153,6 +160,7 @@ function createMockOmpHarness(options?: {
 	return {
 		pi,
 		mainCtx,
+		statusDir,
 		branch,
 		tools,
 		commands,
@@ -173,6 +181,9 @@ function createMockOmpHarness(options?: {
 		},
 		setPendingMessages: (v: boolean) => {
 			pendingMessages = v;
+		},
+		setSessionId: (id: string) => {
+			sessionId = id;
 		},
 		emit,
 		callTool,
@@ -710,4 +721,70 @@ test("/persistent start honours explicit operator budgets above the model limits
 	assert.equal(status.max_minutes, 500);
 	assert.equal(status.max_agents, 40);
 	assert.ok(h.notifications.some(n => n.message.includes("100 rounds, 500m, 40 agents")));
+	});
+
+test("publishes a runtime status snapshot for external surfaces and cleans it up", async () => {
+	const statusDir = mkdtempSync(join(tmpdir(), "omp-persistent-snapshot-"));
+	const h = createMockOmpHarness({
+		statusDir,
+		verifyRunner: async () => ({ code: 0, stdout: "", stderr: "" }),
+		workerRunner: async req => ({ agent: req.workerId, status: "completed", output: "ok" }),
+	});
+	const file = join(statusDir, "sess-1.json");
+	try {
+		await h.emit("session_start", { type: "session_start" });
+		assert.equal(existsSync(file), false);
+
+		// Arming the operator verification gate while idle exposes idle+verify.
+		const cmd = h.commands.get("persistent");
+		await cmd.handler("verify npm test", h.mainCtx);
+		let snapshot = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(snapshot.status, "idle");
+		assert.equal(snapshot.verifyCommand, "npm test");
+		assert.equal(snapshot.cwd, "/tmp/project");
+
+		await h.simulateHumanPrompt("Run");
+		await h.callTool("persistent_start", { objective: "Ship feature", max_rounds: 4, max_agents: 2 });
+		snapshot = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(snapshot.status, "active");
+		assert.equal(snapshot.objective, "Ship feature");
+		assert.equal(snapshot.rounds, 0);
+		assert.equal(snapshot.maxRounds, 4);
+		assert.equal(snapshot.maxAgents, 2);
+		assert.equal(snapshot.sessionId, "sess-1");
+
+		await h.callTool("persistent_pause", { reason: "waiting on review" });
+		snapshot = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(snapshot.status, "paused");
+		assert.equal(snapshot.reason, "waiting on review");
+
+		await cmd.handler("stop done for now", h.mainCtx);
+		snapshot = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(snapshot.status, "stopped");
+
+		await h.emit("session_shutdown", { type: "session_shutdown" });
+		assert.equal(existsSync(file), false);
+	} finally {
+		rmSync(statusDir, { recursive: true, force: true });
+	}
+});
+
+test("switching sessions removes the previous session's snapshot", async () => {
+	const statusDir = mkdtempSync(join(tmpdir(), "omp-persistent-snapshot-"));
+	const h = createMockOmpHarness({ statusDir });
+	const first = join(statusDir, "sess-1.json");
+	const second = join(statusDir, "sess-2.json");
+	try {
+		await h.emit("session_start", { type: "session_start" });
+		await h.simulateHumanPrompt("Run");
+		await h.callTool("persistent_start", { objective: "First session", max_rounds: 2 });
+		assert.equal(existsSync(first), true);
+
+		h.setSessionId("sess-2");
+		await h.emit("session_switch", { type: "session_switch", reason: "new" });
+		assert.equal(existsSync(first), false);
+		assert.equal(existsSync(second), false);
+	} finally {
+		rmSync(statusDir, { recursive: true, force: true });
+	}
 });
