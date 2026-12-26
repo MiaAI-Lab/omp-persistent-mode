@@ -243,6 +243,20 @@ omp plugin config set omp-persistent-mode teamModel inherit
 
 ---
 
+## Runtime status snapshot (external surfaces)
+
+Whenever the run state changes (and while a verification gate is armed on an
+idle run), the plugin writes a small JSON snapshot to
+`$XDG_RUNTIME_DIR/omp-persistent-mode/<sessionId>.json` (mode `0600`; falls
+back to `os.tmpdir()` when `XDG_RUNTIME_DIR` is unset). It carries status,
+objective, rounds, wall-clock budget, agent counts, activity, pause/stop
+reason, verification command and the latest verification verdict (no
+verification output), plus the last team batch summary. The snapshot is
+removed when the session becomes idle or shuts down and is matched by
+external surfaces (such as Tern's `persistent-mode` plugin) to a live process
+by `pid` and `cwd`. Set the `statusDir` extension option to false to disable
+it.
+
 ## Safety & Limits
 
 - **Strict read-only specialists:** `persistent_team` spawns subagents via OMP's `runSubprocess` with `tools: ["read", "grep", "glob"]`, `restrictToolNames: true`, `allowRestrictedExtensionTools: false`, `enableMCP: false`, `enableIrc: false`, `enableLsp: false`, and `memory: false`, backed by a `tool_call` guard that blocks any non-read tool and reports it in `denied_tools`.
@@ -267,6 +281,7 @@ omp plugin config set omp-persistent-mode teamModel inherit
 │   ├── config.ts            # Lockfile + project overrides + env config loader
 │   ├── state.ts             # Pure state machine, round prompts, status & serialization
 │   ├── activity.ts          # Wall-clock activity guard & interruptible persistent_wait
+│   ├── status.ts            # External runtime status snapshot (best-effort)
 │   ├── team.ts              # Team validation, read-only guard, batch orchestrator
 │   ├── omp-team-runner.ts   # OMP runSubprocess adapter for read-only specialists
 │   └── verify.ts            # Operator-only verification command runner & result classifier

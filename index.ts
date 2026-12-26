@@ -22,6 +22,12 @@ import {
 	restorePersistedState,
 	serializeState,
 } from "./lib/state.ts";
+import {
+	buildRuntimeStatusSnapshot,
+	defaultStatusDir,
+	removeRuntimeStatusSnapshot,
+	writeRuntimeStatusSnapshot,
+} from "./lib/status.ts";
 import { runTeam, teamGuard } from "./lib/team.ts";
 import type {
 	PersistentConfig,
@@ -144,6 +150,8 @@ export interface PersistentExtensionOptions {
 	assertTeamRuntime?: (ctx: ExtensionContextLike) => void;
 	createVerifyRunner?: (ctx: ExtensionContextLike) => VerifyRunner;
 	waitPollIntervalMs?: number;
+	/** Directory for the external runtime status snapshot; `false` disables it. */
+	statusDir?: string | false;
 }
 
 /** Parse `/persistent start [--rounds N] [--minutes M] [--agents K] <objective>` arguments. */
@@ -282,6 +290,8 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 		let inPersistentContinuation = false;
 		let seenHumanTurn = false;
 		let lastProcessedAbortTimestamp: number | undefined;
+		const statusDir = overrides?.statusDir === false ? undefined : (overrides?.statusDir ?? defaultStatusDir());
+		let publishedStatusSessionId: string | undefined;
 
 		const reportedConfigDiagnostics = new Set<string>();
 
@@ -298,8 +308,38 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			}
 		}
 
+		function publishRuntimeStatus(ctx: ExtensionContextLike | undefined): void {
+			if (!statusDir || !ctx) return;
+			if (ctx.agent && (ctx.agent.kind !== "main" || ctx.agent.depth > 0)) return;
+			const sessionId = ctx.sessionManager?.getSessionId?.();
+			if (!sessionId) return;
+			if (publishedStatusSessionId && publishedStatusSessionId !== sessionId) {
+				removeRuntimeStatusSnapshot(statusDir, publishedStatusSessionId);
+				publishedStatusSessionId = undefined;
+			}
+			const snapshot = buildRuntimeStatusSnapshot(state, { sessionId, cwd: ctx.cwd });
+			if (snapshot) {
+				writeRuntimeStatusSnapshot(statusDir, snapshot);
+				publishedStatusSessionId = sessionId;
+			} else {
+				removeRuntimeStatusSnapshot(statusDir, sessionId);
+				publishedStatusSessionId = undefined;
+			}
+		}
+
+		function clearRuntimeStatus(ctx: ExtensionContextLike | undefined): void {
+			if (!statusDir) return;
+			const sessionId = ctx?.sessionManager?.getSessionId?.();
+			if (sessionId) removeRuntimeStatusSnapshot(statusDir, sessionId);
+			if (publishedStatusSessionId && publishedStatusSessionId !== sessionId) {
+				removeRuntimeStatusSnapshot(statusDir, publishedStatusSessionId);
+			}
+			publishedStatusSessionId = undefined;
+		}
+
 		function syncStatusUI(ctx: ExtensionContextLike | undefined): void {
 			ctx?.ui?.setStatus?.("persistent-mode", formatStatusLine(state));
+			publishRuntimeStatus(ctx);
 		}
 
 		function persistState(): void {
@@ -1061,6 +1101,7 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			state.activity?.controller.abort();
 			if (ctx?.agent?.kind !== "sub") {
 				ctx?.ui?.setStatus?.("persistent-mode", undefined);
+				clearRuntimeStatus(ctx);
 			}
 		});
 
