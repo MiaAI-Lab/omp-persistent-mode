@@ -189,6 +189,7 @@ A persistent run automatically stops or pauses when any of the following occur:
 | Turn ends on max output tokens (`stopReason === "length"`) | `paused` | `max-tokens` |
 | User cancels/aborts the turn (`Esc` / abort signal) | `paused` | `cancelled` |
 | OMP process restarts or session is resumed while active | `paused` | `restarted` |
+| The message that starts a turn cannot be sent (`/persistent start` or `resume`) | `paused` | `dispatch-failed` |
 | Native OMP `/goal` or `/loop` becomes active during a run | `paused` | `mode-conflict` |
 | Operator verification command times out or cannot execute (`126`/`127`/spawn error) | `paused` | `verify-failed` |
 | Worker cleanup fails during `persistent_team` | `paused` | `worker-cleanup-failed` |

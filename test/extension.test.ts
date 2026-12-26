@@ -711,3 +711,51 @@ test("/persistent start honours explicit operator budgets above the model limits
 	assert.equal(status.max_agents, 40);
 	assert.ok(h.notifications.some(n => n.message.includes("100 rounds, 500m, 40 agents")));
 });
+
+for (const op of ["start", "resume"]) {
+	test(`a failed ${op} dispatch leaves a paused run that can be resumed`, async () => {
+		const h = createMockOmpHarness();
+		await h.emit("session_start", { type: "session_start" });
+		const cmd = h.commands.get("persistent");
+		if (op === "resume") {
+			await cmd.handler("start ship", h.mainCtx);
+			await cmd.handler("pause", h.mainCtx);
+		}
+		const send = h.pi.sendUserMessage;
+		h.pi.sendUserMessage = async () => {
+			throw new Error("dispatch unavailable");
+		};
+		h.notifications.length = 0;
+		await cmd.handler(op === "start" ? "start ship" : "resume", h.mainCtx);
+
+		let status = await h.callTool("persistent_status");
+		assert.equal(status.status, "paused");
+		assert.equal(status.reason, "dispatch-failed");
+		assert.equal(status.objective, "ship");
+		assert.deepEqual(h.notifications.map((n) => n.level), ["error"]);
+
+		h.pi.sendUserMessage = send;
+		await cmd.handler("resume", h.mainCtx);
+		status = await h.callTool("persistent_status");
+		assert.equal(status.status, "active");
+	});
+}
+
+test("a late dispatch failure does not pause the run that replaced it", async () => {
+	const h = createMockOmpHarness();
+	await h.emit("session_start", { type: "session_start" });
+	const cmd = h.commands.get("persistent");
+	const send = h.pi.sendUserMessage;
+	let fail!: (error: Error) => void;
+	h.pi.sendUserMessage = () => new Promise<void>((_, reject) => (fail = reject));
+	const first = cmd.handler("start old", h.mainCtx);
+	await cmd.handler("stop", h.mainCtx);
+	h.pi.sendUserMessage = send;
+	await cmd.handler("start new", h.mainCtx);
+	fail(new Error("dispatch unavailable"));
+	await assert.rejects(first, /dispatch unavailable/);
+
+	const status = await h.callTool("persistent_status");
+	assert.equal(status.status, "active");
+	assert.equal(status.objective, "new");
+});
