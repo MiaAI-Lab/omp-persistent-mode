@@ -486,6 +486,31 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 			return Object.keys(clamped).length > 0 ? { json, clamped } : { json };
 		}
 
+		let dispatchSeq = 0;
+
+		/** Sends the message that starts a turn. If the host rejects it, no turn will advance the run, so pause it. */
+		async function dispatchTurn(message: string, success: string, ctx: ExtensionContextLike): Promise<void> {
+			const run = state;
+			const { startedAt } = run;
+			const seq = ++dispatchSeq;
+			try {
+				await pi.sendUserMessage?.(message);
+			} catch (error) {
+				// A late failure must not touch a run that was paused, stopped, resumed or replaced meanwhile.
+				if (state !== run || state.startedAt !== startedAt || seq !== dispatchSeq || state.status !== "active") {
+					throw error;
+				}
+				settle("paused", "dispatch-failed", ctx);
+				const detail = error instanceof Error ? error.message : String(error);
+				ctx.ui?.notify?.(
+					`Could not send the message to the agent: ${detail}. Persistent mode paused; run /persistent resume to retry.`,
+					"error",
+				);
+				return;
+			}
+			ctx.ui?.notify?.(success, "info");
+		}
+
 		function textResult(text: string, details?: unknown) {
 			return {
 				content: [{ type: "text", text }],
@@ -936,12 +961,10 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 						ctx.ui?.notify?.(error instanceof Error ? error.message : String(error), "error");
 						return;
 					}
-					ctx.ui?.notify?.(
-						`Persistent mode started (${state.maxRounds} rounds, ${state.maxMinutes}m${state.maxAgents ? `, ${state.maxAgents} agents` : ""}${state.verifyCommand ? ", verify gate on" : ""}).`,
-						"info",
-					);
-					await pi.sendUserMessage?.(
+					await dispatchTurn(
 						`Start working toward the active persistent mode objective: ${state.objective}. Use persistent_status if needed; do not call persistent_start again.`,
+						`Persistent mode started (${state.maxRounds} rounds, ${state.maxMinutes}m${state.maxAgents ? `, ${state.maxAgents} agents` : ""}${state.verifyCommand ? ", verify gate on" : ""}).`,
+						ctx,
 					);
 					return;
 				}
@@ -980,9 +1003,10 @@ export function createPersistentModeExtension(overrides?: PersistentExtensionOpt
 					inPersistentContinuation = false;
 					persistState();
 					syncStatusUI(ctx);
-					ctx.ui?.notify?.("Persistent mode resumed.", "info");
-					await pi.sendUserMessage?.(
+					await dispatchTurn(
 						`Persistent mode has been resumed for objective: ${state.objective}. Continue making concrete progress.`,
+						"Persistent mode resumed.",
+						ctx,
 					);
 					return;
 				}
